@@ -3,6 +3,8 @@ name = "network-library"
 version = "0.1.0"
 edition = "2021"
 description = "실시간 게임 서버용 QUIC 네트워크 라이브러리"
+license = "MIT"
+repository = "https://github.com/BerryBless/network-library"
 publish = false
 
 [dependencies]

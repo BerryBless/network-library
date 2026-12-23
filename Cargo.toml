@@ -1,0 +1,19 @@
+[package]
+name = "network-library"
+version = "0.1.0"
+edition = "2021"
+description = "실시간 게임 서버용 QUIC 네트워크 라이브러리"
+publish = false
+
+[dependencies]
+bytes = "1.12"
+quinn = "0.11.12"
+quinn-proto = "0.11.19"
+rcgen = "0.14"
+serde = "1"
+serde_json = "1"
+socket2 = "0.6"
+tokio = { version = "1.55", features = ["time", "io-util"] }
+
+[dev-dependencies]
+tokio = { version = "1.55", features = ["rt-multi-thread", "macros"] }

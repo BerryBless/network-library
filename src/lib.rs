@@ -3,12 +3,18 @@
 
 mod cert;
 mod frame;
+pub mod introducer;
+pub mod p2p;
+mod peer;
 mod quality;
 pub mod relay;
 mod transport;
 
 pub use cert::{dev_cert, follow_cert, from_pem, trust};
 pub use frame::{frame, read_frame};
+pub use peer::{
+    Closed, Config, Event, Lane, Message, Mode, Peer, SendError, Status, MAX_LANES, MAX_MESSAGE, MAX_UNRELIABLE,
+};
 pub use quality::Quality;
 pub use quinn;
 pub use transport::{is_queued, transport, udp};

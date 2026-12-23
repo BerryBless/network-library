@@ -385,6 +385,7 @@ dependencies = [
  "quinn",
  "quinn-proto",
  "rcgen",
+ "ring",
  "serde",
  "serde_json",
  "socket2",

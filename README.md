@@ -13,11 +13,55 @@
 | `frame`, `read_frame` | 스트림에 `[길이 u16][JSON]` 메시지 쓰고 읽기 |
 | `relay::run` | 지연, 유실, 회선 속도를 흉내 내는 UDP 중계기(시험용) |
 
+## 메시지: `Peer`
+
+QUIC 연결을 감싸 메시지를 주고받는다. 양쪽 모두 감싸야 하고, 감싼 연결의 단방향 스트림과 데이터그램은 따로 쓸 수 없다.
+
+```rust
+let peer = Peer::new(conn, &Config::default())?;
+peer.send(0, "공격", Mode::Reliable)?;      // 반드시, 레인 안에서 순서대로
+peer.send(0, position, Mode::NoDelay)?;     // 200ms 안에 못 나가면 버린다
+while let Some(m) = peer.recv().await { /* m.lane, m.number, m.data */ }
+```
+
+- `send`는 기다리지 않는다. 줄이 차면 `SendError::Full`을 돌려준다. 메시지는 512KB까지다.
+- 레인: 우선순위가 작은 수부터 나가고, 같으면 가중치대로 나눈다. 큰 전송 중에도 급한 레인이 앞지른다.
+- 비신뢰는 조각내어 보내고 다 모이면 전한다. 16,500바이트를 넘으면 신뢰로 보낸다.
+- `status`: 지연, 유실, 전송 속도, 밀린 양. `finish`: 신뢰 메시지를 다 전하고 닫기.
+- `Peer::grouped`: 여러 연결에서 받은 것을 통로 하나로 모은다.
+- 혼잡 제어와 암호화는 QUIC이 맡는다.
+
+## P2P: `p2p`, `introducer`
+
+공인 IP가 있는 소개 서버로 상대를 찾고, 양쪽이 동시에 접속해 공유기를 뚫는다(UDP 홀펀칭).
+
+```rust
+let node = Node::start(udp(any)?, Identity::load_or_create(file)?, server, "이름", roots)?;
+let link = node.connect(friend, &Config::default()).await?;                 // 거는 쪽
+if let Some(from) = node.ring().await { node.connect(from, &config).await?; } // 받는 쪽
+```
+
+- 상대는 `PeerId`(인증서 해시)로 확인한다. `PeerId`를 주고받는 일은 게임이 맡는다.
+- 이어진 뒤에는 소개 서버가 꺼져도 계속된다.
+- 연결하면 서로의 IP를 알게 된다. 받는 쪽이 `connect`로 받기 전에는 알리지 않는다.
+- 한쪽이라도 상대마다 포트를 바꾸는 공유기(대칭 NAT) 뒤에 있으면 직접 길이 나지 않을 수 있다.
+  소개 서버에 `Relay`를 주면 그런 둘은 서버를 거친다. 서버는 내용을 볼 수 없다. 켜지 않으면 `P2pError::Unreachable`이다.
+- 중계를 켜면 한 쌍을 이을 때마다 UDP 포트 두 개를 적어도 5초 쓴다. 포트 100개면 초당 10쌍까지다. 모자라면 직접 길만 시도한다.
+
+```
+p2p server 0.0.0.0:7000 [중계용 공인 IP]
+p2p wait <서버 주소> cert.der
+p2p call <서버 주소> cert.der <PeerId>
+```
+
+앞에 `cargo run --release --example`을 붙이고 인자는 `--` 뒤에 쓴다.
+
 ## 써 보기
 
 ```
 cargo test
 cargo run --release --example echo    # 편도 20ms, 유실 2%를 거쳐 주고받기
+sudo tests/nat.sh <p2p 예제 실행 파일>   # 리눅스 커널 NAT 뒤에서 홀펀칭
 ```
 
 다른 프로젝트에서는 `network-library = { git = "https://github.com/BerryBless/network-library" }`.
@@ -25,6 +69,10 @@ cargo run --release --example echo    # 편도 20ms, 유실 2%를 거쳐 주고�
 ## 확인한 것과 아직인 것
 
 - 전쟁 서버에서 봇 3,000명이 동시에 접속해 싸우는 부하로 확인했다. 서버와 봇이 같은 PC에 있었다.
-- 실제 인터넷, 발급받은 인증서, 리눅스에서는 확인하지 않았다.
+- 시험(`cargo test`)은 윈도우와 리눅스(WSL)에서 통과했다. 전쟁 서버 부하 시험은 윈도우에서만 했다.
+- 홀펀칭은 리눅스 빌드를 리눅스 커널 NAT(iptables) 뒤에 두고 확인했다. 윈도우 빌드의 P2P는 한 PC 안에서만 확인했다. 보통 공유기끼리와 같은 공유기 안은 직접, 대칭 NAT이 끼면 중계로 이어졌다.
+- 실제 인터넷, 가정용 공유기, 통신사 NAT, 발급받은 인증서, IPv6에서는 확인하지 않았다.
+- `Peer`와 P2P는 전쟁 서버에서 아직 쓰지 않으며, 대규모 부하로 확인하지 않았다.
+- 이어진 뒤에 받은 쪽 IP가 바뀌거나 양쪽이 함께 바뀌면 끊긴다. 다시 `connect`해야 한다.
 - IP별 접속 제한이 없다. 공개 서버는 쓰는 쪽에서 막아야 한다.
 - 개발용 인증서의 열쇠(`dev_cert`)는 공개 서버에 쓰지 않는다.

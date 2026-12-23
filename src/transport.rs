@@ -59,13 +59,17 @@ impl Controller for GameCongestion {
 
 /// 서버와 클라이언트가 함께 쓰는 QUIC 설정
 pub fn transport() -> Arc<TransportConfig> {
+    Arc::new(game_transport())
+}
+
+pub(crate) fn game_transport() -> TransportConfig {
     let mut t = TransportConfig::default();
     t.congestion_controller_factory(Arc::new(GameCongestionFactory(Arc::new(CubicConfig::default()))));
     t.max_idle_timeout(Some(Duration::from_secs(10).try_into().unwrap()));
     t.keep_alive_interval(Some(Duration::from_secs(3)));
     // 막히면 오래된 데이터그램부터 버린다
     t.datagram_send_buffer_size(16 * 1024);
-    Arc::new(t)
+    t
 }
 
 /// 틱마다 몰려 나가는 패킷을 버리지 않도록 OS 버퍼를 키운 소켓

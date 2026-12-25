@@ -51,6 +51,11 @@ pub struct InputBuffer<I> {
     /// 빠진 번호를 기다릴 최대 틱 수. 넘기면 가장 이른 대기 입력으로 건너뛰어 영구 교착을 막는다.
     max_wait: u32,
     waited: u32,
+    /// 첫 입력이 들어온 뒤 서버가 진행한 틱 수.
+    /// 누적된 갭 대기나 일시 단절로 `consumed`가 서버 시계보다 뒤처져도 정상 클라이언트의
+    /// 입력이 영구 거부되지 않게 하면서, 서버 시계+max_ahead를 넘는 스피드핵은 차단한다.
+    server_ticks: u32,
+    started: bool,
 }
 
 impl<I> InputBuffer<I> {
@@ -64,6 +69,8 @@ impl<I> InputBuffer<I> {
             max_ahead: max_ahead.max(1),
             max_wait: 2,
             waited: 0,
+            server_ticks: 0,
+            started: false,
         }
     }
 
@@ -74,14 +81,16 @@ impl<I> InputBuffer<I> {
     }
 
     /// 받은 입력 하나(번호, 입력). 새로 받아들였으면 true.
-    /// 이미 지난 번호, 이미 대기 중인 중복 번호, 또는 consumed+max_ahead를 넘는 미래 번호는 false.
+    /// 이미 지난 번호, 이미 대기 중인 중복 번호, 또는 허용 미래 폭(max(consumed, server_ticks) + max_ahead)을 넘는 번호는 false.
     pub fn offer(&mut self, seq: u32, input: I) -> bool {
-        if seq <= self.consumed || seq > self.consumed.saturating_add(self.max_ahead) {
+        let ceiling = self.consumed.max(self.server_ticks).saturating_add(self.max_ahead);
+        if seq <= self.consumed || seq > ceiling {
             return false;
         }
         if self.pending.contains_key(&seq) {
             return false;
         }
+        self.started = true;
         self.pending.insert(seq, input);
         // 가득 차면 가장 오래된 것을 버리고 그 번호까지 건너뛴다(막힘 방지)
         while self.pending.len() > self.cap {
@@ -96,6 +105,9 @@ impl<I> InputBuffer<I> {
     /// 빠진 번호가 `max_wait`틱을 넘어 오지 않으면 가장 이른 대기 입력으로 건너뛴다.
     /// 대기 입력이 없거나 아직 기다리는 중이면 None — 쓰는 쪽은 직전 입력을 재사용한다.
     pub fn take(&mut self) -> Option<I> {
+        if self.started {
+            self.server_ticks = self.server_ticks.saturating_add(1);
+        }
         let next = self.consumed.checked_add(1)?;
         if let Some(v) = self.pending.remove(&next) {
             self.consumed = next;
@@ -121,6 +133,8 @@ impl<I> InputBuffer<I> {
         self.pending.clear();
         self.consumed = 0;
         self.waited = 0;
+        self.server_ticks = 0;
+        self.started = false;
     }
 
     /// 아직 안 꺼낸 입력 수(밀림 깊이 — R2 지표).
@@ -216,6 +230,25 @@ mod tests {
         assert_eq!(b.backlog(), 0);
         assert!(b.offer(1, 'a'));
         assert_eq!(b.take(), Some('a'));
+    }
+
+    #[test]
+    fn dropout_longer_than_max_ahead_recovers_after_starved_ticks() {
+        let mut b = InputBuffer::new(8, 8);
+        assert!(b.offer(1, 1));
+        assert_eq!(b.take(), Some(1));
+        // 15틱 동안 패킷이 통째로 유실(max_ahead=8보다 긴 일시 단절)
+        for _ in 0..15 {
+            assert_eq!(b.take(), None);
+        }
+        // 단절 직후 도착한 최신 입력(seq 16)이 영구 거부되지 않고 max_wait 뒤 복구되어야 한다
+        assert!(b.offer(16, 16));
+        assert_eq!(b.take(), None);
+        assert_eq!(b.take(), None);
+        assert_eq!(b.take(), Some(16));
+        assert_eq!(b.consumed(), 16);
+        // 복구된 뒤에도 서버 시계(19)+max_ahead(8)=27을 넘는 스피드핵 번호는 거부된다
+        assert!(!b.offer(28, 28));
     }
 
     #[test]

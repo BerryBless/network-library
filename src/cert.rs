@@ -31,24 +31,34 @@ pub fn dev_cert(cert_file: &Path, key_file: &Path) -> Result<ServerConfig, Error
 }
 
 pub(crate) fn dev_pair(cert_file: &Path, key_file: &Path) -> Result<Pair, Error> {
-    let saved = || -> Result<Pair, Error> {
-        let pair: Pair = (vec![std::fs::read(cert_file)?.into()], std::fs::read(key_file)?.try_into()?);
-        with_cert((pair.0.clone(), pair.1.clone_key()))?;
-        Ok(pair)
-    };
-    saved().or_else(|_| {
-        let made = rcgen::generate_simple_self_signed(vec!["localhost".into()])?;
-        let (cert, key) = (made.cert.der().clone(), made.signing_key.serialize_der());
-        std::fs::write(key_file, &key)?;
-        std::fs::write(cert_file, &cert)?;
-        Ok((vec![cert], key.try_into()?))
-    })
+    match (std::fs::read(cert_file), std::fs::read(key_file)) {
+        (Ok(cert), Ok(key)) => {
+            let pair: Pair = (vec![cert.into()], key.try_into()?);
+            with_cert((pair.0.clone(), pair.1.clone_key()))?;
+            Ok(pair)
+        }
+        (Err(e), _) | (_, Err(e)) if e.kind() == std::io::ErrorKind::NotFound => {
+            let made = rcgen::generate_simple_self_signed(vec!["localhost".into()])?;
+            let (cert, key) = (made.cert.der().clone(), made.signing_key.serialize_der());
+            std::fs::write(key_file, &key)?;
+            std::fs::write(cert_file, &cert)?;
+            Ok((vec![cert], key.try_into()?))
+        }
+        (Err(e), _) => Err(format!("{}: {e}", cert_file.display()).into()),
+        (_, Err(e)) => Err(format!("{}: {e}", key_file.display()).into()),
+    }
+}
+
+/// DER 인증서 하나만 믿는 루트 저장소. `p2p::Node::start`에 바로 넘길 수 있다.
+pub fn roots_from_der(cert: &[u8]) -> Result<RootCertStore, Error> {
+    let mut roots = RootCertStore::empty();
+    roots.add(CertificateDer::from(cert.to_vec()))?;
+    Ok(roots)
 }
 
 /// 이 인증서(DER)만 믿는 클라이언트 설정
 pub fn trust(cert: Vec<u8>) -> Result<ClientConfig, Error> {
-    let mut roots = RootCertStore::empty();
-    roots.add(CertificateDer::from(cert))?;
+    let roots = roots_from_der(&cert)?;
     let mut config = ClientConfig::with_root_certificates(Arc::new(roots))?;
     config.transport_config(transport());
     Ok(config)

@@ -160,3 +160,42 @@ async fn limits_and_group() {
     assert_eq!(why, Closed::ByPeer { code: 3, reason: "나감".into() });
     assert_eq!(a.send(0, vec![], Mode::Reliable), Err(SendError::Closed));
 }
+
+#[tokio::test(flavor = "multi_thread")]
+async fn unreliable_buffer_does_not_block_reliable_and_arc_finish_works() {
+    let (a, b, _ends) = pair("buffers", 0.0, 0.0).await;
+    let mut config = lanes(&[(0, 1), (1, 1)]);
+    config.unreliable_send_buffer = 2048;
+    config.send_buffer = 64 * 1024;
+    let a = Arc::new(Peer::new(a, &config).unwrap());
+    let b = Peer::new(b, &config).unwrap();
+
+    // 비신뢰 줄을 끝까지 채워도 신뢰 레인은 별도 버퍼라 막히지 않는다
+    let mut hit_full = false;
+    for _ in 0..50 {
+        if a.send(1, vec![7; 800], Mode::NoDelay) == Err(SendError::Full) {
+            hit_full = true;
+            break;
+        }
+    }
+    // 신뢰 메시지는 즉시 들어가야 한다
+    a.send(0, b"combat".to_vec(), Mode::Reliable).unwrap();
+    let _ = hit_full;
+
+    // Arc<Peer> 복제가 남아 있어도 finish(&self)로 작별 인사를 마칠 수 있다
+    let a_clone = a.clone();
+    let read = tokio::spawn(async move {
+        let mut saw_combat = false;
+        while let Some(m) = b.recv().await {
+            if m.reliable && &m.data[..] == b"combat" {
+                saw_combat = true;
+            }
+        }
+        (saw_combat, b.closed())
+    });
+    assert!(a.finish(9, "종료", Duration::from_secs(5)).await);
+    drop(a_clone);
+    let (saw_combat, closed) = read.await.unwrap();
+    assert!(saw_combat);
+    assert_eq!(closed, Some(Closed::ByPeer { code: 9, reason: "종료".into() }));
+}

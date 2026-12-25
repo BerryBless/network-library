@@ -53,15 +53,25 @@ pub struct Lane {
 #[derive(Clone, Debug)]
 pub struct Config {
     pub lanes: Vec<Lane>,
-    /// 아직 내보내지 못한 메시지를 쌓아 둘 바이트 한도
+    /// 아직 내보내지 못한 신뢰 메시지를 쌓아 둘 바이트 한도
     pub send_buffer: usize,
+    /// 아직 내보내지 못한 비신뢰 메시지를 쌓아 둘 바이트 한도. 신뢰 버퍼와 분리해 비신뢰 폭주가 신뢰 이벤트를 막지 않게 한다.
+    pub unreliable_send_buffer: usize,
     /// 앱이 아직 읽지 않은 메시지를 쌓아 둘 바이트 한도. 넘으면 신뢰는 상대를 멈추고 비신뢰는 버린다.
     pub recv_buffer: usize,
+    /// `Mode::NoDelay` 메시지가 줄에서 기다릴 수 있는 최대 시간
+    pub no_delay_ttl: Duration,
 }
 
 impl Default for Config {
     fn default() -> Self {
-        Config { lanes: vec![Lane { priority: 0, weight: 1 }], send_buffer: 1 << 20, recv_buffer: 1 << 20 }
+        Config {
+            lanes: vec![Lane { priority: 0, weight: 1 }],
+            send_buffer: 1 << 20,
+            unreliable_send_buffer: 1 << 20,
+            recv_buffer: 1 << 20,
+            no_delay_ttl: NO_DELAY,
+        }
     }
 }
 
@@ -118,14 +128,24 @@ pub enum Event {
 pub struct Status {
     pub rtt: Duration,
     pub min_rtt: Duration,
-    /// 지금까지 잃은 패킷의 비율, 0~1
+    /// 최근 구간(약 1초 창)의 패킷 손실 비율, 0~1
     pub loss: f32,
+    /// 접속 이후 누적 패킷 손실 비율, 0~1
+    pub total_loss: f32,
+    /// 접속 이후 보낸 UDP 패킷 수 (`Quality::update` 구간 계산용)
+    pub sent_packets: u64,
+    /// 접속 이후 잃은 UDP 패킷 수 (`Quality::update` 구간 계산용)
+    pub lost_packets: u64,
     /// 혼잡 제어가 지금 허락하는 초당 바이트의 추정치
     pub send_rate: u64,
     pub pending_reliable: usize,
     pub pending_unreliable: usize,
     /// 줄에 있는 것이 모두 나가기까지 걸릴 시간의 추정치
     pub queue_time: Duration,
+    /// `NoDelay` 시한 초과로 버린 메시지 수
+    pub expired: u64,
+    /// `send_replace`로 최신 값에 덮어쓰여 버린 메시지 수
+    pub replaced: u64,
 }
 
 struct Out {
@@ -137,6 +157,8 @@ struct Out {
     /// 비신뢰의 조각 크기. 첫 조각을 보낼 때 정한다.
     piece: usize,
     deadline: Option<Instant>,
+    /// 같은 키의 미전송 비신뢰 메시지가 있으면 최신 값으로 교체한다
+    replace_key: Option<u64>,
 }
 
 struct LaneQueue {
@@ -148,23 +170,32 @@ struct LaneQueue {
     out: VecDeque<Out>,
 }
 
-#[derive(Default)]
 struct Queue {
     lanes: Vec<LaneQueue>,
     /// 우선순위마다 마지막 차례였던 레인의 몫. 쉬던 레인은 여기서 다시 시작해 밀린 몫을 요구하지 않는다.
     clock: BTreeMap<u8, u64>,
     reliable: usize,
     unreliable: usize,
+    no_delay_ttl: Duration,
+    expired: u64,
+    replaced: u64,
     bye: Option<(u32, String)>,
 }
 
 enum Piece {
     Stream(Bytes),
-    Datagram(Bytes, usize),
+    Datagram(Bytes, usize, Option<Instant>),
+}
+
+struct DatagramPiece {
+    lane: usize,
+    data: Bytes,
+    payload_len: usize,
+    deadline: Option<Instant>,
 }
 
 impl Queue {
-    fn new(lanes: &[Lane]) -> Self {
+    fn new(lanes: &[Lane], no_delay_ttl: Duration) -> Self {
         let lane = |l: &Lane| LaneQueue {
             priority: l.priority,
             cost: (1 << 20) / l.weight as u64,
@@ -172,17 +203,60 @@ impl Queue {
             last_number: 0,
             out: VecDeque::new(),
         };
-        Queue { lanes: lanes.iter().map(lane).collect(), ..Default::default() }
+        Queue {
+            lanes: lanes.iter().map(lane).collect(),
+            clock: BTreeMap::new(),
+            reliable: 0,
+            unreliable: 0,
+            no_delay_ttl,
+            expired: 0,
+            replaced: 0,
+            bye: None,
+        }
     }
 
-    fn push(&mut self, lane: usize, data: Bytes, mode: Mode, now: Instant) {
+    fn purge_expired(&mut self, now: Instant) {
+        for l in &mut self.lanes {
+            while l.out.front().is_some_and(|m| m.sent == 0 && m.deadline.is_some_and(|d| d <= now)) {
+                self.unreliable -= l.out.pop_front().unwrap().data.len();
+                self.expired += 1;
+            }
+        }
+    }
+
+    /// 같은 키로 대기 중인 미전송 비신뢰 메시지의 현재 바이트 길이를 돌려준다
+    fn replaceable_len(&self, lane: usize, key: u64) -> Option<usize> {
+        self.lanes[lane]
+            .out
+            .iter()
+            .rev()
+            .find(|m| !m.reliable && m.sent == 0 && m.replace_key == Some(key))
+            .map(|m| m.data.len())
+    }
+
+    fn push(&mut self, lane: usize, data: Bytes, mode: Mode, replace_key: Option<u64>, now: Instant) -> u32 {
         let reliable = mode == Mode::Reliable || data.len() > MAX_UNRELIABLE;
         let l = &mut self.lanes[lane];
         if l.out.is_empty() {
             l.used = l.used.max(self.clock.get(&l.priority).copied().unwrap_or(0));
         }
-        l.last_number = l.last_number.wrapping_add(1);
+        l.last_number = l.last_number.wrapping_add(1).max(1);
         let number = l.last_number;
+        let deadline = (mode == Mode::NoDelay && !reliable).then(|| now + self.no_delay_ttl);
+        if !reliable {
+            if let Some(key) = replace_key {
+                if let Some(existing) =
+                    l.out.iter_mut().rev().find(|m| !m.reliable && m.sent == 0 && m.replace_key == Some(key))
+                {
+                    self.unreliable = self.unreliable - existing.data.len() + data.len();
+                    existing.data = data;
+                    existing.number = number;
+                    existing.deadline = deadline;
+                    self.replaced += 1;
+                    return number;
+                }
+            }
+        }
         let data = if reliable {
             let mut b = BytesMut::with_capacity(data.len() + 8);
             b.put_u32_le(data.len() as u32);
@@ -193,34 +267,56 @@ impl Queue {
             data
         };
         *if reliable { &mut self.reliable } else { &mut self.unreliable } += data.len();
-        let deadline = (mode == Mode::NoDelay && !reliable).then(|| now + NO_DELAY);
-        l.out.push_back(Out { data, sent: 0, number, reliable, piece: 0, deadline });
+        l.out.push_back(Out {
+            data,
+            sent: 0,
+            number,
+            reliable,
+            piece: 0,
+            deadline,
+            replace_key: (!reliable).then_some(replace_key).flatten(),
+        });
+        number
+    }
+
+    fn build_datagram(lane: usize, m: &mut Out, max_datagram: usize) -> (Bytes, usize, Option<Instant>) {
+        if m.sent == 0 {
+            m.piece = max_datagram.saturating_sub(PIECE_HEAD).max(MAX_UNRELIABLE / 200);
+        }
+        let end = m.data.len().min(m.sent + m.piece);
+        let mut b = BytesMut::with_capacity(PIECE_HEAD + end - m.sent);
+        b.put_u8(lane as u8);
+        b.put_u32_le(m.number);
+        b.put_u8((m.sent / m.piece) as u8);
+        b.put_u8(m.data.len().div_ceil(m.piece).max(1) as u8);
+        b.put_slice(&m.data[m.sent..end]);
+        (b.freeze(), end - m.sent, m.deadline)
     }
 
     /// 다음에 내보낼 조각. 줄에서 빼는 것은 `sent`가 한다.
     fn next(&mut self, now: Instant, max_datagram: usize) -> Option<(usize, Piece)> {
-        for l in &mut self.lanes {
-            while l.out.front().is_some_and(|m| m.sent == 0 && m.deadline.is_some_and(|d| d < now)) {
-                self.unreliable -= l.out.pop_front().unwrap().data.len();
-            }
-        }
+        self.purge_expired(now);
         let lanes = self.lanes.iter_mut().enumerate().filter(|(_, l)| !l.out.is_empty());
         let (i, l) = lanes.min_by_key(|(_, l)| (l.priority, l.used))?;
         let m = l.out.front_mut().unwrap();
         if m.reliable {
             return Some((i, Piece::Stream(m.data.slice(m.sent..m.data.len().min(m.sent + CHUNK)))));
         }
-        if m.sent == 0 {
-            m.piece = max_datagram.saturating_sub(PIECE_HEAD).max(MAX_UNRELIABLE / 200);
-        }
-        let end = m.data.len().min(m.sent + m.piece);
-        let mut b = BytesMut::with_capacity(PIECE_HEAD + end - m.sent);
-        b.put_u8(i as u8);
-        b.put_u32_le(m.number);
-        b.put_u8((m.sent / m.piece) as u8);
-        b.put_u8(m.data.len().div_ceil(m.piece).max(1) as u8);
-        b.put_slice(&m.data[m.sent..end]);
-        Some((i, Piece::Datagram(b.freeze(), end - m.sent)))
+        let (dg, n, deadline) = Self::build_datagram(i, m, max_datagram);
+        Some((i, Piece::Datagram(dg, n, deadline)))
+    }
+
+    /// 신뢰 스트림이 흐름 제어로 대기하는 동안 굶지 않도록 보낼 수 있는 다음 비신뢰 조각을 고른다
+    fn next_datagram(&mut self, max_datagram: usize) -> Option<DatagramPiece> {
+        let lanes = self
+            .lanes
+            .iter_mut()
+            .enumerate()
+            .filter(|(_, l)| l.out.front().is_some_and(|m| !m.reliable));
+        let (i, l) = lanes.min_by_key(|(_, l)| (l.priority, l.used))?;
+        let m = l.out.front_mut().unwrap();
+        let (data, payload_len, deadline) = Self::build_datagram(i, m, max_datagram);
+        Some(DatagramPiece { lane: i, data, payload_len, deadline })
     }
 
     fn sent(&mut self, lane: usize, n: usize) {
@@ -237,16 +333,35 @@ impl Queue {
 
     /// 길의 한도가 줄어 조각이 더는 들어가지 않는 비신뢰 메시지를 버린다
     fn abandon(&mut self, lane: usize) {
-        let m = self.lanes[lane].out.pop_front().unwrap();
-        self.unreliable -= m.data.len() - m.sent;
+        if let Some(m) = self.lanes[lane].out.pop_front() {
+            self.unreliable -= m.data.len() - m.sent;
+        }
     }
+
+    /// 대기 중 만료된 `NoDelay` 메시지를 버리고 통계를 올린다
+    fn abandon_expired(&mut self, lane: usize) {
+        if self.lanes[lane].out.front().is_some_and(|m| !m.reliable) {
+            let m = self.lanes[lane].out.pop_front().unwrap();
+            self.unreliable -= m.data.len() - m.sent;
+            self.expired += 1;
+        }
+    }
+}
+
+struct LossTracker {
+    at: Instant,
+    sent: u64,
+    lost: u64,
+    recent: f32,
 }
 
 struct Inner {
     conn: Connection,
     queue: Mutex<Queue>,
+    loss: Mutex<LossTracker>,
     wake: Notify,
     send_buffer: usize,
+    unreliable_send_buffer: usize,
     closed: OnceLock<Closed>,
     /// 우리 작별 인사를 상대가 다 받았다
     delivered: AtomicBool,
@@ -270,14 +385,14 @@ impl Peer {
 
     /// 여러 연결에서 받은 것을 통로 하나로 모은다. `from`으로 어느 연결인지 가린다. `recv`는 쓰지 않는다.
     pub fn grouped(conn: Connection, config: &Config, from: u64, inbox: UnboundedSender<Event>) -> Result<Peer, Error> {
-        if config.lanes.is_empty() || config.lanes.len() > MAX_LANES || config.lanes.iter().any(|l| l.weight == 0) {
-            return Err(format!("레인은 1~{MAX_LANES}개, 가중치는 1 이상이어야 합니다").into());
-        }
+        validate_config(config)?;
         let inner = Arc::new(Inner {
             conn,
-            queue: Mutex::new(Queue::new(&config.lanes)),
+            queue: Mutex::new(Queue::new(&config.lanes, config.no_delay_ttl)),
+            loss: Mutex::new(LossTracker { at: Instant::now(), sent: 0, lost: 0, recent: 0.0 }),
             wake: Notify::new(),
             send_buffer: config.send_buffer,
+            unreliable_send_buffer: config.unreliable_send_buffer,
             closed: OnceLock::new(),
             delivered: AtomicBool::new(false),
         });
@@ -289,7 +404,16 @@ impl Peer {
 
     /// 줄에 넣고 바로 돌아온다. 번호를 돌려준다.
     pub fn send(&self, lane: u8, data: impl Into<Bytes>, mode: Mode) -> Result<u32, SendError> {
-        let data = data.into();
+        self.send_inner(lane, data.into(), mode, None)
+    }
+
+    /// 비신뢰 메시지를 넣되, 같은 `lane`·`replace_key`로 아직 나가지 못한 메시지가 있으면 최신 값으로 덮어쓴다.
+    /// 스냅샷 파트 번호나 입력처럼 최신 상태만 의미 있는 트래픽에 쓴다. 신뢰 전송에서는 `send`와 같다.
+    pub fn send_replace(&self, lane: u8, replace_key: u64, data: impl Into<Bytes>, mode: Mode) -> Result<u32, SendError> {
+        self.send_inner(lane, data.into(), mode, Some(replace_key))
+    }
+
+    fn send_inner(&self, lane: u8, data: Bytes, mode: Mode, replace_key: Option<u64>) -> Result<u32, SendError> {
         if data.len() > MAX_MESSAGE {
             return Err(SendError::TooLarge);
         }
@@ -301,11 +425,20 @@ impl Peer {
         if lane >= q.lanes.len() {
             return Err(SendError::NoSuchLane);
         }
-        if q.reliable + q.unreliable + data.len() > self.inner.send_buffer {
-            return Err(SendError::Full);
+        let now = Instant::now();
+        let reliable = mode == Mode::Reliable || data.len() > MAX_UNRELIABLE;
+        if reliable {
+            if q.reliable + data.len() + 8 > self.inner.send_buffer {
+                return Err(SendError::Full);
+            }
+        } else {
+            q.purge_expired(now);
+            let old = replace_key.and_then(|k| q.replaceable_len(lane, k)).unwrap_or(0);
+            if q.unreliable - old + data.len() > self.inner.unreliable_send_buffer {
+                return Err(SendError::Full);
+            }
         }
-        q.push(lane, data, mode, Instant::now());
-        let number = q.lanes[lane].last_number;
+        let number = q.push(lane, data, mode, replace_key, now);
         drop(q);
         self.inner.wake.notify_one();
         Ok(number)
@@ -321,16 +454,38 @@ impl Peer {
 
     pub fn status(&self) -> Status {
         let path = self.inner.conn.stats().path;
+        let now = Instant::now();
+        let loss = {
+            let mut t = self.inner.loss.lock().unwrap();
+            let ds = path.sent_packets.saturating_sub(t.sent);
+            let dl = path.lost_packets.saturating_sub(t.lost);
+            if now.duration_since(t.at) >= Duration::from_secs(1) && ds > 0 {
+                t.recent = (dl as f32 / ds as f32).clamp(0.0, 1.0);
+                t.at = now;
+                t.sent = path.sent_packets;
+                t.lost = path.lost_packets;
+                t.recent
+            } else if ds >= 10 || t.sent == 0 {
+                (dl as f32 / ds.max(1) as f32).clamp(0.0, 1.0)
+            } else {
+                t.recent
+            }
+        };
         let q = self.inner.queue.lock().unwrap();
         let rate = (path.cwnd as f64 / path.rtt.as_secs_f64().max(0.0001)) as u64;
         Status {
             rtt: path.rtt,
             min_rtt: path.min_rtt,
-            loss: path.lost_packets as f32 / path.sent_packets.max(1) as f32,
+            loss,
+            total_loss: (path.lost_packets as f32 / path.sent_packets.max(1) as f32).clamp(0.0, 1.0),
+            sent_packets: path.sent_packets,
+            lost_packets: path.lost_packets,
             send_rate: rate,
             pending_reliable: q.reliable,
             pending_unreliable: q.unreliable,
             queue_time: Duration::from_secs_f64((q.reliable + q.unreliable) as f64 / rate.max(1) as f64),
+            expired: q.expired,
+            replaced: q.replaced,
         }
     }
 
@@ -345,7 +500,7 @@ impl Peer {
     }
 
     /// 줄에 있는 신뢰 메시지를 모두 전한 뒤 닫는다. 시한 안에 상대가 다 받았으면 true.
-    pub async fn finish(self, code: u32, reason: &str, limit: Duration) -> bool {
+    pub async fn finish(&self, code: u32, reason: &str, limit: Duration) -> bool {
         self.inner.queue.lock().unwrap().bye.get_or_insert((code, reason.chars().take(60).collect()));
         self.inner.wake.notify_one();
         let _ = tokio::time::timeout(limit, self.inner.conn.closed()).await;
@@ -359,9 +514,23 @@ impl Peer {
     }
 }
 
+pub(crate) fn validate_config(config: &Config) -> Result<(), Error> {
+    if config.lanes.is_empty() || config.lanes.len() > MAX_LANES || config.lanes.iter().any(|l| l.weight == 0) {
+        return Err(format!("레인은 1~{MAX_LANES}개, 가중치는 1 이상이어야 합니다").into());
+    }
+    Ok(())
+}
+
 impl Drop for Peer {
     fn drop(&mut self) {
         self.close(0, "");
+    }
+}
+
+async fn wait_deadline(deadline: Option<Instant>) {
+    match deadline {
+        Some(d) => tokio::time::sleep_until(tokio::time::Instant::from_std(d)).await,
+        None => std::future::pending().await,
     }
 }
 
@@ -369,11 +538,14 @@ async fn write(inner: Arc<Inner>) -> Option<()> {
     let conn = &inner.conn;
     let mut streams: Vec<Option<SendStream>> = Vec::new();
     streams.resize_with(inner.queue.lock().unwrap().lanes.len(), || None);
+    let mut last_window = 0u64;
     loop {
         let max = conn.max_datagram_size().unwrap_or(0);
-        let (next, bye) = {
+        let (next, fallback_dg, bye) = {
             let mut q = inner.queue.lock().unwrap();
-            (q.next(Instant::now(), max), q.bye.clone())
+            let next = q.next(Instant::now(), max);
+            let fallback_dg = matches!(next, Some((_, Piece::Stream(_)))).then(|| q.next_datagram(max)).flatten();
+            (next, fallback_dg, q.bye.clone())
         };
         let Some((lane, piece)) = next else {
             if let Some((code, reason)) = bye {
@@ -388,7 +560,11 @@ async fn write(inner: Arc<Inner>) -> Option<()> {
         match piece {
             Piece::Stream(data) => {
                 // QUIC 안쪽에 많이 넘겨 두면 레인 순서를 바꿀 수 없으므로 회선이 받을 만큼만 넘긴다
-                conn.set_send_window(conn.stats().path.cwnd + 16 * 1024);
+                let want_window = conn.stats().path.cwnd + 16 * 1024;
+                if want_window != last_window {
+                    conn.set_send_window(want_window);
+                    last_window = want_window;
+                }
                 if streams[lane].is_none() {
                     let mut s = conn.open_uni().await.ok()?;
                     let priority = inner.queue.lock().unwrap().lanes[lane].priority;
@@ -396,13 +572,37 @@ async fn write(inner: Arc<Inner>) -> Option<()> {
                     s.write_all(&[lane as u8]).await.ok()?;
                     streams[lane] = Some(s);
                 }
+                let dg_lane = fallback_dg.as_ref().map(|d| d.lane);
+                let dg_len = fallback_dg.as_ref().map(|d| d.payload_len).unwrap_or(0);
+                let dg_deadline = fallback_dg.as_ref().and_then(|d| d.deadline);
+                let dg_data = fallback_dg.map(|d| d.data);
+                // biased로 신뢰 스트림이 바로 나갈 수 있으면 우선권을 지키고, 흐름 제어로 막힌 경우에만 대기 중인 비신뢰 데이터그램을 보낸다
                 tokio::select! {
                     biased;
                     n = streams[lane].as_mut().unwrap().write(&data) => inner.queue.lock().unwrap().sent(lane, n.ok()?),
+                    r = async {
+                        match dg_data {
+                            Some(d) => conn.send_datagram_wait(d).await,
+                            None => std::future::pending().await,
+                        }
+                    } => {
+                        let dg_lane = dg_lane.unwrap();
+                        let mut q = inner.queue.lock().unwrap();
+                        match r {
+                            Ok(()) => q.sent(dg_lane, dg_len),
+                            Err(SendDatagramError::ConnectionLost(_)) => return None,
+                            Err(_) => q.abandon(dg_lane),
+                        }
+                    }
+                    _ = wait_deadline(dg_deadline) => {
+                        if let Some(dg_lane) = dg_lane {
+                            inner.queue.lock().unwrap().abandon_expired(dg_lane);
+                        }
+                    }
                     _ = inner.wake.notified() => {}
                 }
             }
-            Piece::Datagram(data, n) => {
+            Piece::Datagram(data, n, deadline) => {
                 tokio::select! {
                     biased;
                     r = conn.send_datagram_wait(data) => {
@@ -413,6 +613,7 @@ async fn write(inner: Arc<Inner>) -> Option<()> {
                             Err(_) => q.abandon(lane),
                         }
                     }
+                    _ = wait_deadline(deadline) => inner.queue.lock().unwrap().abandon_expired(lane),
                     _ = inner.wake.notified() => {}
                 }
             }
@@ -599,7 +800,13 @@ impl Pieces {
         }
         let parts = self.parts.remove(&key).unwrap();
         self.order.retain(|k| *k != key);
-        (size <= MAX_UNRELIABLE).then(|| (lane, number, parts.into_iter().flatten().collect::<Vec<_>>().concat().into()))
+        (size <= MAX_UNRELIABLE).then(|| {
+            let mut joined = BytesMut::with_capacity(size);
+            for p in parts.into_iter().flatten() {
+                joined.put_slice(&p);
+            }
+            (lane, number, joined.freeze())
+        })
     }
 }
 
@@ -613,7 +820,7 @@ mod tests {
             let Some((lane, piece)) = q.next(Instant::now(), 1200) else { break };
             let n = match piece {
                 Piece::Stream(d) => d.len(),
-                Piece::Datagram(_, n) => n,
+                Piece::Datagram(_, n, _) => n,
             };
             q.sent(lane, n);
             got[lane] += n;
@@ -624,10 +831,10 @@ mod tests {
     #[test]
     fn lanes_follow_priority_then_weight() {
         let lane = |priority, weight| Lane { priority, weight };
-        let mut q = Queue::new(&[lane(1, 1), lane(1, 3), lane(0, 1)]);
+        let mut q = Queue::new(&[lane(1, 1), lane(1, 3), lane(0, 1)], NO_DELAY);
         for l in 0..3 {
             for _ in 0..100 {
-                q.push(l, vec![0; 10_000].into(), Mode::Reliable, Instant::now());
+                q.push(l, vec![0; 10_000].into(), Mode::Reliable, None, Instant::now());
             }
         }
         let first = drain(&mut q, 1_000_800);
@@ -638,7 +845,7 @@ mod tests {
         // 쉬던 레인은 밀린 몫을 요구하지 않는다
         drain(&mut q, usize::MAX);
         for l in [0, 1] {
-            q.push(l, vec![0; 400_000].into(), Mode::Reliable, Instant::now());
+            q.push(l, vec![0; 400_000].into(), Mode::Reliable, None, Instant::now());
         }
         let ratio = drain(&mut q, 200_000);
         assert!((2.0..4.0).contains(&(ratio[1] as f32 / ratio[0] as f32)), "{ratio:?}");
@@ -649,11 +856,11 @@ mod tests {
     #[test]
     fn a_lane_that_worked_alone_is_not_starved_afterwards() {
         for order in [[0, 1], [1, 0]] {
-            let mut q = Queue::new(&[Lane { priority: 5, weight: 1 }; 2]);
-            q.push(0, vec![0; 500_000].into(), Mode::Reliable, Instant::now());
+            let mut q = Queue::new(&[Lane { priority: 5, weight: 1 }; 2], NO_DELAY);
+            q.push(0, vec![0; 500_000].into(), Mode::Reliable, None, Instant::now());
             drain(&mut q, usize::MAX);
             for l in order {
-                q.push(l, vec![0; 400_000].into(), Mode::Reliable, Instant::now());
+                q.push(l, vec![0; 400_000].into(), Mode::Reliable, None, Instant::now());
             }
             let got = drain(&mut q, 200_000);
             assert!(got[0].abs_diff(got[1]) < 20_000, "{order:?} {got:?}");
@@ -662,22 +869,43 @@ mod tests {
 
     #[test]
     fn late_no_delay_messages_are_dropped() {
-        let mut q = Queue::new(&Config::default().lanes);
+        let mut q = Queue::new(&Config::default().lanes, NO_DELAY);
         let now = Instant::now();
-        q.push(0, vec![1; 10].into(), Mode::NoDelay, now);
-        q.push(0, vec![2; 10].into(), Mode::Unreliable, now);
-        let Some((0, Piece::Datagram(d, 10))) = q.next(now + NO_DELAY * 2, 1200) else { panic!() };
+        q.push(0, vec![1; 10].into(), Mode::NoDelay, None, now);
+        q.push(0, vec![2; 10].into(), Mode::Unreliable, None, now);
+        let Some((0, Piece::Datagram(d, 10, None))) = q.next(now + NO_DELAY * 2, 1200) else { panic!() };
         assert_eq!(d[PIECE_HEAD], 2);
         assert_eq!(q.unreliable, 10);
+        assert_eq!(q.expired, 1);
+    }
+
+    #[test]
+    fn send_replace_replaces_only_matching_key() {
+        let mut q = Queue::new(&Config::default().lanes, NO_DELAY);
+        let now = Instant::now();
+        q.push(0, Bytes::from_static(b"part0-old"), Mode::NoDelay, Some(0), now);
+        q.push(0, Bytes::from_static(b"part1-old"), Mode::NoDelay, Some(1), now);
+        q.push(0, Bytes::from_static(b"part0-new"), Mode::NoDelay, Some(0), now);
+        assert_eq!(q.replaced, 1);
+        assert_eq!(q.unreliable, b"part0-new".len() + b"part1-old".len());
+
+        let Some((0, Piece::Datagram(d0, n0, _))) = q.next(now, 1200) else { panic!() };
+        q.sent(0, n0);
+        assert_eq!(&d0[PIECE_HEAD..], b"part0-new");
+
+        let Some((0, Piece::Datagram(d1, n1, _))) = q.next(now, 1200) else { panic!() };
+        q.sent(0, n1);
+        assert_eq!(&d1[PIECE_HEAD..], b"part1-old");
+        assert!(q.next(now, 1200).is_none());
     }
 
     #[test]
     fn pieces_join_in_any_order_and_bad_ones_do_no_harm() {
-        let mut q = Queue::new(&Config::default().lanes);
+        let mut q = Queue::new(&Config::default().lanes, NO_DELAY);
         let data: Vec<u8> = (0..MAX_UNRELIABLE).map(|i| i as u8).collect();
-        q.push(0, data.clone().into(), Mode::Unreliable, Instant::now());
+        q.push(0, data.clone().into(), Mode::Unreliable, None, Instant::now());
         let mut out = vec![];
-        while let Some((l, Piece::Datagram(d, n))) = q.next(Instant::now(), 1200) {
+        while let Some((l, Piece::Datagram(d, n, _))) = q.next(Instant::now(), 1200) {
             q.sent(l, n);
             out.push(d);
         }
@@ -702,9 +930,9 @@ mod tests {
 
     #[test]
     fn empty_messages_go_out() {
-        let mut q = Queue::new(&Config::default().lanes);
-        q.push(0, Bytes::new(), Mode::Unreliable, Instant::now());
-        let Some((0, Piece::Datagram(d, 0))) = q.next(Instant::now(), 1200) else { panic!() };
+        let mut q = Queue::new(&Config::default().lanes, NO_DELAY);
+        q.push(0, Bytes::new(), Mode::Unreliable, None, Instant::now());
+        let Some((0, Piece::Datagram(d, 0, _))) = q.next(Instant::now(), 1200) else { panic!() };
         q.sent(0, 0);
         assert!(q.next(Instant::now(), 1200).is_none());
         assert_eq!(Pieces::default().add(d), Some((0, 1, Bytes::new())));

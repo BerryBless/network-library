@@ -1,8 +1,8 @@
-use network_library::introducer::{dev_server_config, Introducer, Relay};
-use network_library::p2p::{Identity, Link, Node, P2pError, PeerId};
-use network_library::quinn::rustls::{pki_types::CertificateDer, RootCertStore};
+use network_library::introducer::{ephemeral_server_config, Introducer, Relay};
+use network_library::p2p::{Identity, Link, Node, NodeState, P2pError, PeerId};
+use network_library::quinn::rustls::RootCertStore;
 use network_library::quinn::{Endpoint, EndpointConfig, ServerConfig, TokioRuntime};
-use network_library::{udp, Config, Mode};
+use network_library::{roots_from_der, udp, Config, Event, Mode};
 use std::net::SocketAddr;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -14,14 +14,9 @@ struct World {
     config: ServerConfig,
 }
 
-fn world(name: &str, relay: Option<Relay>) -> World {
-    let dir = std::env::temp_dir().join(format!("network-library-p2p-{name}-{}", std::process::id()));
-    std::fs::create_dir_all(&dir).unwrap();
-    let (cert, key) = (dir.join("cert.der"), dir.join("key.der"));
-    let config = dev_server_config(&cert, &key).unwrap();
-    let mut roots = RootCertStore::empty();
-    roots.add(CertificateDer::from(std::fs::read(&cert).unwrap())).unwrap();
-    std::fs::remove_dir_all(&dir).unwrap();
+fn world(_name: &str, relay: Option<Relay>) -> World {
+    let (config, cert) = ephemeral_server_config().unwrap();
+    let roots = roots_from_der(&cert).unwrap();
     let socket = udp("127.0.0.1:0".parse().unwrap()).unwrap();
     let server = Endpoint::new(EndpointConfig::default(), Some(config.clone()), socket, Arc::new(TokioRuntime)).unwrap();
     tokio::spawn(Introducer::new(relay).serve(server.clone()));
@@ -167,4 +162,104 @@ fn identity_file_is_kept_and_a_broken_one_is_not_replaced() {
     assert!(Identity::load_or_create(&file).is_err());
     assert_eq!(std::fs::read(&file).unwrap(), "깨짐".as_bytes());
     std::fs::remove_file(file).unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn failed_call_does_not_leave_stale_calling_state() {
+    let w = world("stale-call", None);
+    let a = w.node().await;
+    let b_id = Identity::new().unwrap();
+    let b_peer_id = b_id.id();
+    let config = Config::default();
+
+    // B가 아직 없으므로 NotFound
+    assert_eq!(a.connect(b_peer_id, &config).await.err(), Some(P2pError::NotFound));
+
+    // 이제 B가 붙어 A를 부르면, 이전 실패 기록 때문에 상호 동의로 오판하지 않고 정상 Ring이 와야 한다
+    let b = Node::start(udp("127.0.0.1:0".parse().unwrap()).unwrap(), b_id, w.addr, "localhost", w.roots.clone()).unwrap();
+    tokio::time::timeout(Duration::from_secs(5), b.online()).await.unwrap();
+    let (ring, _) = tokio::join!(
+        tokio::time::timeout(Duration::from_secs(3), a.ring()),
+        async {
+            let r = tokio::time::timeout(Duration::from_millis(300), b.connect(a.id(), &config)).await;
+            assert!(r.is_err(), "A가 받기 전에 Go로 넘어가면 안 된다");
+        }
+    );
+    assert_eq!(ring.unwrap(), Some(b_peer_id));
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn replaced_identity_stops_reconnecting_and_bad_cert_exposes_error() {
+    let w = world("replaced", None);
+    let file = std::env::temp_dir().join(format!("network-library-dup-{}.pem", std::process::id()));
+    let id1 = Identity::load_or_create(&file).unwrap();
+    let id2 = Identity::load_or_create(&file).unwrap();
+    std::fs::remove_file(&file).unwrap();
+
+    let n1 = Node::start(udp("127.0.0.1:0".parse().unwrap()).unwrap(), id1, w.addr, "localhost", w.roots.clone()).unwrap();
+    tokio::time::timeout(Duration::from_secs(5), n1.online()).await.unwrap();
+    let mut watch1 = n1.watch_state();
+
+    let n2 = Node::start(udp("127.0.0.1:0".parse().unwrap()).unwrap(), id2, w.addr, "localhost", w.roots.clone()).unwrap();
+    tokio::time::timeout(Duration::from_secs(5), n2.online()).await.unwrap();
+
+    // n1은 Replaced 상태가 되고 재접속 핑퐁을 멈춘다
+    tokio::time::timeout(Duration::from_secs(3), watch1.wait_for(|s| *s == NodeState::Replaced))
+        .await
+        .expect("n1이 Replaced를 감지해야 한다")
+        .unwrap();
+    tokio::time::sleep(Duration::from_millis(1400)).await;
+    assert_eq!(n1.state(), NodeState::Replaced);
+    assert!(matches!(n2.state(), NodeState::Online(_)), "n2가 다시 밀려나면 안 된다");
+
+    // 잘못된 인증서로 붙으면 last_error에 원인이 담긴다
+    let (_, other_cert) = ephemeral_server_config().unwrap();
+    let bad = Node::start(
+        udp("127.0.0.1:0".parse().unwrap()).unwrap(),
+        Identity::new().unwrap(),
+        w.addr,
+        "localhost",
+        roots_from_der(&other_cert).unwrap(),
+    )
+    .unwrap();
+    let mut bad_watch = bad.watch_state();
+    let st = tokio::time::timeout(Duration::from_secs(5), bad_watch.wait_for(|s| matches!(s, NodeState::Offline { last_error: Some(_) })))
+        .await
+        .expect("인증서 불일치 오류가 보고되어야 한다")
+        .unwrap()
+        .clone();
+    assert!(matches!(st, NodeState::Offline { last_error: Some(ref e) } if !e.is_empty()));
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn connect_grouped_and_direct_dial_work() {
+    // 1) connect_grouped
+    let w = world("grouped", None);
+    let (a, b) = (w.node().await, w.node().await);
+    let config = Config::default();
+    let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+    let (x, y) = tokio::join!(
+        a.connect(b.id(), &config),
+        b.connect_grouped(a.id(), &config, 77, tx)
+    );
+    let (x, _y) = (x.unwrap(), y.unwrap());
+    x.peer.send(0, "묶음", Mode::Reliable).unwrap();
+    let Some(Event::Message(m)) = tokio::time::timeout(Duration::from_secs(3), rx.recv()).await.unwrap() else { panic!() };
+    assert_eq!((m.from, &m.data[..]), (77, "묶음".as_bytes()));
+
+    // 2) 소개 서버 없는 직접 접속(PeerId@주소)
+    let host = Node::direct(udp("127.0.0.1:0".parse().unwrap()).unwrap(), Identity::new().unwrap()).unwrap();
+    let guest = Node::direct(udp("127.0.0.1:0".parse().unwrap()).unwrap(), Identity::new().unwrap()).unwrap();
+    let addr = host.local_addr().unwrap();
+    let (g_link, h_link) = tokio::join!(
+        guest.dial_direct(addr, host.id(), &config),
+        host.accept_direct(&config)
+    );
+    let (g_link, h_link) = (g_link.unwrap(), h_link.unwrap().unwrap());
+    assert_eq!((g_link.id, h_link.id, g_link.relayed, h_link.relayed), (host.id(), guest.id(), false, false));
+    talk(&g_link, &h_link).await;
+
+    // 잘못된 PeerId로 직접 접속하면 거부된다
+    let wrong: PeerId = "cd".repeat(32).parse().unwrap();
+    assert_eq!(guest.dial_direct(addr, wrong, &config).await.err(), Some(P2pError::Unreachable));
 }

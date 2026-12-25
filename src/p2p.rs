@@ -4,16 +4,17 @@
 //! 서버가 본 주소가 곧 상대가 두드릴 주소다. 상대는 인증서의 해시(`PeerId`)로 확인하며,
 //! `PeerId`를 믿을 만한 길로 받았다면 소개 서버도 가운데에서 엿볼 수 없다.
 
-use crate::introducer::{ToClient, ToServer, VERSION};
+use crate::introducer::{ToClient, ToServer, REPLACED_CODE, REPLACED_REASON, VERSION};
+use crate::peer::validate_config;
 use crate::transport::game_transport;
-use crate::{frame, read_frame, Config, Error, Peer};
+use crate::{frame, read_frame, Config, Error, Event, Peer};
 use quinn::crypto::rustls::{QuicClientConfig, QuicServerConfig};
 use quinn::rustls::client::danger::{HandshakeSignatureValid, ServerCertVerified, ServerCertVerifier};
 use quinn::rustls::crypto::{verify_tls13_signature, CryptoProvider};
 use quinn::rustls::pki_types::{pem::PemObject, CertificateDer, PrivateKeyDer, ServerName, UnixTime};
 use quinn::rustls::server::danger::{ClientCertVerified, ClientCertVerifier};
 use quinn::rustls::{self, version::TLS13, DigitallySignedStruct, DistinguishedName, RootCertStore, SignatureScheme};
-use quinn::{ClientConfig, Connection, Endpoint, EndpointConfig, ServerConfig, TokioRuntime};
+use quinn::{ClientConfig, Connection, ConnectionError, Endpoint, EndpointConfig, ServerConfig, TokioRuntime};
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 use std::net::{SocketAddr, UdpSocket};
@@ -97,11 +98,23 @@ impl Identity {
             Ok(pem) => Identity::from_pem(&pem),
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
                 let pem = Identity::make()?;
+                let tmp = file.with_extension(format!("tmp-{}", std::process::id()));
                 let mut open = std::fs::OpenOptions::new();
                 open.write(true).create_new(true);
                 #[cfg(unix)]
                 std::os::unix::fs::OpenOptionsExt::mode(&mut open, 0o600);
-                std::io::Write::write_all(&mut open.open(file)?, &pem)?;
+                let write = (|| -> std::io::Result<()> {
+                    std::io::Write::write_all(&mut open.open(&tmp)?, &pem)?;
+                    std::fs::rename(&tmp, file)
+                })();
+                if let Err(e) = write {
+                    let _ = std::fs::remove_file(&tmp);
+                    // 동시에 다른 스레드/프로세스가 먼저 만들었다면 그것을 읽는다
+                    if let Ok(existing) = std::fs::read(file) {
+                        return Identity::from_pem(&existing);
+                    }
+                    return Err(e.into());
+                }
                 Identity::from_pem(&pem)
             }
             Err(e) => Err(e.into()),
@@ -140,6 +153,8 @@ pub(crate) enum Allow {
     One(PeerId),
     /// 지금 연결하려는 상대만
     Waiting(Waiting),
+    /// 인증서를 내민 누구나(직접 접속 수신용)
+    AnyPeer,
     /// 누구나. 인증서가 없어도 된다.
     Anyone,
 }
@@ -156,7 +171,7 @@ impl Pin {
         let ok = match &self.allow {
             Allow::One(want) => *want == id,
             Allow::Waiting(w) => w.lock().unwrap().contains_key(&id),
-            Allow::Anyone => true,
+            Allow::AnyPeer | Allow::Anyone => true,
         };
         ok.then_some(()).ok_or(rustls::CertificateError::ApplicationVerificationFailure.into())
     }
@@ -228,6 +243,8 @@ pub enum P2pError {
     Unreachable,
     /// 이 상대에게 이미 연결하는 중이다
     Busy,
+    /// 레인 설정이 올바르지 않다
+    InvalidConfig,
 }
 
 impl std::fmt::Display for P2pError {
@@ -239,12 +256,24 @@ impl std::fmt::Display for P2pError {
             P2pError::NoAnswer => "상대가 답하지 않습니다",
             P2pError::Unreachable => "상대에게 가는 길을 뚫지 못했습니다",
             P2pError::Busy => "이미 연결하는 중입니다",
+            P2pError::InvalidConfig => "레인 설정이 올바르지 않습니다",
         })
     }
 }
 impl std::error::Error for P2pError {}
 
-/// 이어진 상대
+/// 소개 서버와의 접속 상태
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum NodeState {
+    /// 아직 붙지 않았거나 끊어져 다시 붙는 중이다. `last_error`에 마지막 실패 까닭이 담긴다.
+    Offline { last_error: Option<String> },
+    /// 소개 서버에 붙어 있다. 서버가 본 내 공인 주소.
+    Online(SocketAddr),
+    /// 같은 신원(`Identity`)으로 다른 접속이 들어와 밀려났다. 무한 재접속을 막기 위해 재시도를 멈춘다.
+    Replaced,
+}
+
+/// 이어진 상대(`Peer`로 감싼 상태)
 pub struct Link {
     pub peer: Peer,
     pub id: PeerId,
@@ -252,10 +281,22 @@ pub struct Link {
     pub relayed: bool,
 }
 
+/// 이어진 상대(원시 QUIC `Connection`)
+pub struct RawLink {
+    pub conn: Connection,
+    pub id: PeerId,
+    pub relayed: bool,
+}
+
 /// 소개 서버가 양쪽에 함께 보내는 출발 신호
 struct Go {
     addrs: Vec<SocketAddr>,
     relay: Option<SocketAddr>,
+}
+
+enum TalkEnd {
+    Replaced,
+    Error(String),
 }
 
 struct Shared {
@@ -266,18 +307,19 @@ struct Shared {
     /// 우리를 부른 상대와 그 시각
     rung: Mutex<HashMap<PeerId, Instant>>,
     out: Mutex<Option<mpsc::UnboundedSender<ToServer>>>,
-    seen_as: watch::Sender<Option<SocketAddr>>,
+    state: watch::Sender<NodeState>,
 }
 
-/// 소개 서버에 붙어 있는 나. 버리면 새 상대를 받지 않지만, 이어진 연결은 살아 있다.
+/// 소개 서버에 붙어 있는 나(또는 직접 접속용 노드). 버리면 새 상대를 받지 않지만, 이어진 연결은 살아 있다.
 pub struct Node {
     shared: Arc<Shared>,
     rings: tokio::sync::Mutex<mpsc::UnboundedReceiver<PeerId>>,
+    direct_incoming: tokio::sync::Mutex<Option<mpsc::UnboundedReceiver<RawLink>>>,
     _tasks: JoinSet<()>,
 }
 
 impl Node {
-    /// 소개 서버에 붙는다. 끊기면 스스로 다시 붙는다.
+    /// 소개 서버에 붙는다. 끊기면 스스로 다시 붙는다(같은 신원으로 밀려난 경우는 멈춘다).
     /// `socket`은 서버와 같은 주소 종류(IPv4/IPv6)여야 하고, `roots`는 서버 인증서를 확인할 발급자들이다.
     pub fn start(socket: UdpSocket, me: Identity, server: SocketAddr, server_name: &str, roots: RootCertStore) -> Result<Node, Error> {
         let waiting = Waiting::default();
@@ -304,7 +346,7 @@ impl Node {
             calls: Default::default(),
             rung: Default::default(),
             out: Default::default(),
-            seen_as: watch::channel(None).0,
+            state: watch::channel(NodeState::Offline { last_error: None }).0,
         });
         let (ring_tx, rings) = mpsc::unbounded_channel();
         let mut tasks = JoinSet::new();
@@ -312,30 +354,83 @@ impl Node {
         let (s, name) = (shared.clone(), server_name.to_string());
         tasks.spawn(async move {
             loop {
-                let _ = s.talk(&to_server, server, &name, &ring_tx).await;
+                let end = s.talk(&to_server, server, &name, &ring_tx).await;
                 *s.out.lock().unwrap() = None;
-                s.seen_as.send_replace(None);
                 for (_, c) in s.calls.lock().unwrap().drain() {
                     let _ = c.send(Err(P2pError::Offline));
+                }
+                match end {
+                    TalkEnd::Replaced => {
+                        s.state.send_replace(NodeState::Replaced);
+                        break;
+                    }
+                    TalkEnd::Error(why) => {
+                        s.state.send_replace(NodeState::Offline { last_error: Some(why) });
+                    }
                 }
                 sleep(Duration::from_secs(1)).await;
             }
         });
-        Ok(Node { shared, rings: rings.into(), _tasks: tasks })
+        Ok(Node { shared, rings: rings.into(), direct_incoming: None.into(), _tasks: tasks })
+    }
+
+    /// 소개 서버 없이 `PeerId@주소`로 직접 접속을 주고받는 노드(LAN·로컬 테스트·직접 호스팅용).
+    /// 들어오는 연결은 `accept_direct*`로 받고, 거는 쪽은 `dial_direct*`로 연결한다.
+    pub fn direct(socket: UdpSocket, me: Identity) -> Result<Node, Error> {
+        let mut tls = rustls::ServerConfig::builder_with_provider(crypto())
+            .with_protocol_versions(&[&TLS13])?
+            .with_client_cert_verifier(Pin::new(Allow::AnyPeer))
+            .with_single_cert(vec![me.cert.clone()], me.key.clone_key())?;
+        tls.alpn_protocols = vec![ALPN.to_vec()];
+        let mut accept = ServerConfig::with_crypto(Arc::new(QuicServerConfig::try_from(tls)?));
+        accept.transport_config(punch_transport());
+        let endpoint = Endpoint::new(EndpointConfig::default(), Some(accept), socket, Arc::new(TokioRuntime))?;
+
+        let shared = Arc::new(Shared {
+            endpoint,
+            me,
+            waiting: Waiting::default(),
+            calls: Default::default(),
+            rung: Default::default(),
+            out: Default::default(),
+            state: watch::channel(NodeState::Offline { last_error: None }).0,
+        });
+        let (_ring_tx, rings) = mpsc::unbounded_channel();
+        let (direct_tx, direct_rx) = mpsc::unbounded_channel();
+        let mut tasks = JoinSet::new();
+        tasks.spawn(shared.clone().accept_direct_loop(direct_tx));
+        Ok(Node { shared, rings: rings.into(), direct_incoming: Some(direct_rx).into(), _tasks: tasks })
     }
 
     pub fn id(&self) -> PeerId {
         self.shared.me.id()
     }
 
-    /// 소개 서버에 붙을 때까지 기다린다. 서버가 본 내 공인 주소를 준다.
-    pub async fn online(&self) -> SocketAddr {
-        self.shared.seen_as.subscribe().wait_for(Option::is_some).await.unwrap().unwrap()
+    /// 이 노드가 열고 있는 로컬 UDP 주소. 직접 접속(`Node::direct`)에서 상대에게 알려 줄 때 쓴다.
+    pub fn local_addr(&self) -> std::io::Result<SocketAddr> {
+        self.shared.endpoint.local_addr()
     }
 
-    /// 상대를 불러 잇는다. 상대가 받아 주어야 하며, 이어지면 서로의 IP 주소를 알게 된다.
-    /// 양쪽이 동시에 불러도 연결은 하나만 생긴다.
-    pub async fn connect(&self, to: PeerId, config: &Config) -> Result<Link, P2pError> {
+    /// 소개 서버와의 현재 접속 상태(온라인·오프라인·마지막 실패 이유·신원 충돌 교체).
+    pub fn state(&self) -> NodeState {
+        self.shared.state.borrow().clone()
+    }
+
+    /// 소개 서버와의 접속 상태 변화를 기다리는 구독 채널. 폴링 없이 온라인/오프라인 전환을 바로 받는다.
+    pub fn watch_state(&self) -> watch::Receiver<NodeState> {
+        self.shared.state.subscribe()
+    }
+
+    /// 소개 서버에 붙을 때까지 기다린다. 서버가 본 내 공인 주소를 준다.
+    pub async fn online(&self) -> SocketAddr {
+        let mut rx = self.shared.state.subscribe();
+        let st = rx.wait_for(|s| matches!(s, NodeState::Online(_))).await.unwrap();
+        let NodeState::Online(addr) = *st else { unreachable!() };
+        addr
+    }
+
+    /// 상대를 불러 원시 QUIC 연결로 잇는다. `Peer::grouped` 등으로 직접 감쌀 때 쓴다.
+    pub async fn connect_raw(&self, to: PeerId) -> Result<RawLink, P2pError> {
         if to == self.id() {
             return Err(P2pError::NotFound);
         }
@@ -360,7 +455,89 @@ impl Node {
             Ok(Err(_)) => return Err(P2pError::Offline),
             Err(_) => return Err(P2pError::NoAnswer),
         };
-        self.shared.punch(to, go, config).await
+        self.shared.punch(to, go).await
+    }
+
+    /// 상대를 불러 잇는다. 상대가 받아 주어야 하며, 이어지면 서로의 IP 주소를 알게 된다.
+    /// 양쪽이 동시에 불러도 연결은 하나만 생긴다.
+    pub async fn connect(&self, to: PeerId, config: &Config) -> Result<Link, P2pError> {
+        validate_config(config).map_err(|_| P2pError::InvalidConfig)?;
+        let raw = self.connect_raw(to).await?;
+        let peer = Peer::new(raw.conn, config).map_err(|_| P2pError::InvalidConfig)?;
+        Ok(Link { peer, id: raw.id, relayed: raw.relayed })
+    }
+
+    /// 상대를 불러 이어진 연결을 공용 이벤트 통로(`Peer::grouped`)에 바로 묶는다.
+    pub async fn connect_grouped(
+        &self,
+        to: PeerId,
+        config: &Config,
+        from: u64,
+        inbox: mpsc::UnboundedSender<Event>,
+    ) -> Result<Link, P2pError> {
+        validate_config(config).map_err(|_| P2pError::InvalidConfig)?;
+        let raw = self.connect_raw(to).await?;
+        let peer = Peer::grouped(raw.conn, config, from, inbox).map_err(|_| P2pError::InvalidConfig)?;
+        Ok(Link { peer, id: raw.id, relayed: raw.relayed })
+    }
+
+    /// 소개 서버 없이 상대의 `PeerId`와 주소로 직접 접속해 원시 연결을 만든다.
+    pub async fn dial_direct_raw(&self, addr: SocketAddr, to: PeerId) -> Result<RawLink, P2pError> {
+        if to == self.id() {
+            return Err(P2pError::NotFound);
+        }
+        let dial = self.shared.endpoint.connect_with(self.shared.dial_config(to), addr, "p2p").map_err(|_| P2pError::Unreachable)?;
+        let conn = timeout(PUNCH, dial).await.map_err(|_| P2pError::Unreachable)?.map_err(|_| P2pError::Unreachable)?;
+        Ok(RawLink { conn, id: to, relayed: false })
+    }
+
+    /// 소개 서버 없이 상대의 `PeerId`와 주소로 직접 접속한다(LAN·로컬 호스트용).
+    pub async fn dial_direct(&self, addr: SocketAddr, to: PeerId, config: &Config) -> Result<Link, P2pError> {
+        validate_config(config).map_err(|_| P2pError::InvalidConfig)?;
+        let raw = self.dial_direct_raw(addr, to).await?;
+        let peer = Peer::new(raw.conn, config).map_err(|_| P2pError::InvalidConfig)?;
+        Ok(Link { peer, id: raw.id, relayed: false })
+    }
+
+    /// 소개 서버 없이 직접 접속한 뒤 공용 이벤트 통로(`Peer::grouped`)에 바로 묶는다.
+    pub async fn dial_direct_grouped(
+        &self,
+        addr: SocketAddr,
+        to: PeerId,
+        config: &Config,
+        from: u64,
+        inbox: mpsc::UnboundedSender<Event>,
+    ) -> Result<Link, P2pError> {
+        validate_config(config).map_err(|_| P2pError::InvalidConfig)?;
+        let raw = self.dial_direct_raw(addr, to).await?;
+        let peer = Peer::grouped(raw.conn, config, from, inbox).map_err(|_| P2pError::InvalidConfig)?;
+        Ok(Link { peer, id: raw.id, relayed: false })
+    }
+
+    /// `Node::direct`로 연 노드가 다음 직접 접속을 원시 연결로 받는다. 노드가 멈추면 None.
+    pub async fn accept_direct_raw(&self) -> Option<RawLink> {
+        self.direct_incoming.lock().await.as_mut()?.recv().await
+    }
+
+    /// `Node::direct`로 연 노드가 다음 직접 접속을 `Link`로 받는다.
+    pub async fn accept_direct(&self, config: &Config) -> Result<Option<Link>, P2pError> {
+        validate_config(config).map_err(|_| P2pError::InvalidConfig)?;
+        let Some(raw) = self.accept_direct_raw().await else { return Ok(None) };
+        let peer = Peer::new(raw.conn, config).map_err(|_| P2pError::InvalidConfig)?;
+        Ok(Some(Link { peer, id: raw.id, relayed: false }))
+    }
+
+    /// `Node::direct`로 연 노드가 다음 직접 접속을 `Peer::grouped`로 묶어 받는다.
+    pub async fn accept_direct_grouped(
+        &self,
+        config: &Config,
+        from: u64,
+        inbox: mpsc::UnboundedSender<Event>,
+    ) -> Result<Option<Link>, P2pError> {
+        validate_config(config).map_err(|_| P2pError::InvalidConfig)?;
+        let Some(raw) = self.accept_direct_raw().await else { return Ok(None) };
+        let peer = Peer::grouped(raw.conn, config, from, inbox).map_err(|_| P2pError::InvalidConfig)?;
+        Ok(Some(Link { peer, id: raw.id, relayed: false }))
     }
 
     /// 나를 부르는 다음 상대. `connect(그 상대)`로 받고, `refuse(그 상대)`로 거절한다.
@@ -400,51 +577,74 @@ impl Shared {
         self.out.lock().unwrap().as_ref().and_then(|o| o.send(m).ok()).ok_or(P2pError::Offline)
     }
 
-    /// 소개 서버와의 대화. 끊기면 돌아온다.
+    /// 소개 서버와의 대화. 끊기면 그 까닭을 돌려준다.
     async fn talk(
         &self,
         config: &ClientConfig,
         server: SocketAddr,
         name: &str,
         rings: &mpsc::UnboundedSender<PeerId>,
-    ) -> Result<(), Error> {
-        let conn = self.endpoint.connect_with(config.clone(), server, name)?.await?;
-        let (mut tx, mut rx) = conn.open_bi().await?;
-        tx.write_all(&frame(&ToServer::Hello { version: VERSION, local: self.local_addr(server).into_iter().collect() })).await?;
-        let (out, mut outgoing) = mpsc::unbounded_channel();
-        let write = async {
-            while let Some(m) = outgoing.recv().await {
-                tx.write_all(&frame(&m)).await?;
-            }
-            Ok::<_, Error>(())
+    ) -> TalkEnd {
+        let dial = match self.endpoint.connect_with(config.clone(), server, name) {
+            Ok(d) => d,
+            Err(e) => return TalkEnd::Error(e.to_string()),
         };
-        let read = async {
-            loop {
-                match serde_json::from_slice(&read_frame(&mut rx, 4096).await?)? {
-                    ToClient::Welcome { you } => {
-                        *self.out.lock().unwrap() = Some(out.clone());
-                        self.seen_as.send_replace(Some(you));
-                    }
-                    ToClient::Ring { from } => {
-                        self.rung.lock().unwrap().insert(from, Instant::now());
-                        let _ = rings.send(from);
-                    }
-                    ToClient::Gone { from } => drop(self.rung.lock().unwrap().remove(&from)),
-                    ToClient::Go { peer, addrs, relay } => {
-                        self.rung.lock().unwrap().remove(&peer);
-                        if let Some(c) = self.calls.lock().unwrap().remove(&peer) {
-                            let _ = c.send(Ok(Go { addrs, relay }));
+        let conn = match dial.await {
+            Ok(c) => c,
+            Err(e) => return TalkEnd::Error(e.to_string()),
+        };
+        let r: Result<(), Error> = async {
+            let (mut tx, mut rx) = conn.open_bi().await?;
+            tx.write_all(&frame(&ToServer::Hello {
+                version: VERSION,
+                local: self.local_addr(server).into_iter().collect(),
+            }))
+            .await?;
+            let (out, mut outgoing) = mpsc::unbounded_channel();
+            let write = async {
+                while let Some(m) = outgoing.recv().await {
+                    tx.write_all(&frame(&m)).await?;
+                }
+                Ok::<_, Error>(())
+            };
+            let read = async {
+                loop {
+                    match serde_json::from_slice(&read_frame(&mut rx, 4096).await?)? {
+                        ToClient::Welcome { you } => {
+                            *self.out.lock().unwrap() = Some(out.clone());
+                            self.state.send_replace(NodeState::Online(you));
                         }
-                    }
-                    ToClient::No { peer, found } => {
-                        if let Some(c) = self.calls.lock().unwrap().remove(&peer) {
-                            let _ = c.send(Err(if found { P2pError::Refused } else { P2pError::NotFound }));
+                        ToClient::Ring { from } => {
+                            self.rung.lock().unwrap().insert(from, Instant::now());
+                            let _ = rings.send(from);
+                        }
+                        ToClient::Gone { from } => drop(self.rung.lock().unwrap().remove(&from)),
+                        ToClient::Go { peer, addrs, relay } => {
+                            self.rung.lock().unwrap().remove(&peer);
+                            if let Some(c) = self.calls.lock().unwrap().remove(&peer) {
+                                let _ = c.send(Ok(Go { addrs, relay }));
+                            }
+                        }
+                        ToClient::No { peer, found } => {
+                            if let Some(c) = self.calls.lock().unwrap().remove(&peer) {
+                                let _ = c.send(Err(if found { P2pError::Refused } else { P2pError::NotFound }));
+                            }
                         }
                     }
                 }
+            };
+            tokio::select! { r = write => r, r = read => r }
+        }
+        .await;
+        if let Some(ConnectionError::ApplicationClosed(c)) = conn.close_reason() {
+            if c.error_code.into_inner() == u64::from(REPLACED_CODE) && c.reason.as_ref() == REPLACED_REASON {
+                return TalkEnd::Replaced;
             }
-        };
-        tokio::select! { r = write => r, r = read => r }
+        }
+        match r {
+            Ok(()) => TalkEnd::Error("소개 서버와의 연결이 닫혔습니다".into()),
+            Err(e) => TalkEnd::Error(e.to_string()),
+        }
     }
 
     /// 같은 공유기 뒤의 상대에게 알려 줄 주소. 서버로 나가는 랜카드의 것이다.
@@ -476,8 +676,19 @@ impl Shared {
         }
     }
 
+    async fn accept_direct_loop(self: Arc<Self>, tx: mpsc::UnboundedSender<RawLink>) {
+        while let Some(incoming) = self.endpoint.accept().await {
+            let tx = tx.clone();
+            tokio::spawn(async move {
+                let Ok(Ok(conn)) = timeout(PUNCH, async { incoming.await }).await else { return };
+                let Some(id) = PeerId::of_connection(&conn) else { return };
+                let _ = tx.send(RawLink { conn, id, relayed: false });
+            });
+        }
+    }
+
     /// 상대의 모든 주소를 두드리고, 이어진 길 가운데 하나를 양쪽이 함께 고른다
-    async fn punch(&self, to: PeerId, go: Go, config: &Config) -> Result<Link, P2pError> {
+    async fn punch(&self, to: PeerId, go: Go) -> Result<RawLink, P2pError> {
         let (found, mut paths) = mpsc::unbounded_channel();
         self.waiting.lock().unwrap().insert(to, found.clone());
         let _waiting = Defer(|| drop(self.waiting.lock().unwrap().remove(&to)));
@@ -508,7 +719,7 @@ impl Shared {
                     Some(conn) = paths.recv() => {
                         if !choose {
                             hearing.spawn(agree(conn));
-                        } else if let Ok(Some(conn)) = timeout(Duration::from_secs(3), propose(conn)).await {
+                        } else if let Ok(Some(conn)) = timeout(Duration::from_millis(800), propose(conn)).await {
                             return conn;
                         }
                     }
@@ -518,8 +729,7 @@ impl Shared {
         };
         let conn = timeout(PUNCH, pick).await.map_err(|_| P2pError::Unreachable)?;
         let relayed = Some(conn.remote_address()) == go.relay;
-        let peer = Peer::new(conn, config).map_err(|_| P2pError::Unreachable)?;
-        Ok(Link { peer, id: to, relayed })
+        Ok(RawLink { conn, id: to, relayed })
     }
 
     fn dial_config(&self, to: PeerId) -> ClientConfig {

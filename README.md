@@ -56,6 +56,40 @@ p2p call <서버 주소> cert.der <PeerId>
 
 앞에 `cargo run --release --example`을 붙이고 인자는 `--` 뒤에 쓴다.
 
+## 넷코드 도구
+
+전송 위, 게임 규칙 아래에 놓이는 실시간 넷코드 조각들. 모두 게임 규칙을 모르고(타입 generic),
+실제 운영 서버에서 검증된 패턴만 담았다. QUIC이 암호화·무결성·재전송 방어·스트림 우선순위를 이미
+맡으므로, 손으로 짜던 그 계층들은 여기 없다.
+
+| 모듈 | 하는 일 |
+|---|---|
+| `interp` | 원격 엔티티 보간. 몇 틱 과거로 렌더해 끊김을 메운다. 외삽 금지·hold last. `Lerp`(f32, `[f32; N]`, 각도 `Radians`) |
+| `predict` | 클라이언트 예측·보정. `step(state, input)`만 받아 즉각 반응하고, 서버 ack로 되돌린 뒤 이후 입력만 재적용 |
+| `rewind` | 지연 보상 위치 이력. 쏜 사람이 본 틱으로 되감는다. 틱은 u32(float는 ~6일에 틱 유실), RTT로 되감기 제한 |
+| `quantize` | 스냅샷 축소. 좌표 1/256 고정소수(i16), 각도 u16, 비트팩(`BitPacker`). NaN·범위 밖은 안전하게 |
+| `input` | 입력 손실 대비·치트 방지. 패킷당 최근 K입력 중복(`InputWindow`), 번호 순 소비·미래 번호 거부(`InputBuffer`) |
+
+```rust
+// 보간: 스냅샷마다 push, 렌더 때 "최신 - delay"로 뽑는다(외삽 안 함)
+let mut e = Interpolator::new(8);
+e.push(server_time, [x, y, z]);
+let shown = e.at(server_clock - DELAY);
+
+// 예측·보정: 서버와 같은 step 함수로
+let mut p = Predictor::new(start, 64);
+let seq = p.predict(input, step);                 // 즉시 반영, 이 seq를 보낸다
+p.reconcile(ack_seq, server_state, step, |a, b| dist(a, b) > 0.01);
+
+// 지연 보상
+let allow = rewind_allowance(rtt, 30, 2, 12);
+let tick = hist.clamp_view(view_tick, allow).unwrap();
+let was_here = hist.at(tick);
+```
+
+설계는 ProjectH(실제 운영한 .NET 배틀로얄 서버)와 war-server의 넷코드에서 가져왔다.
+결정론적 락스텝이 아니라 **서버 권위 + 예측 + 허용오차 보정** 방식이다.
+
 ## 써 보기
 
 ```

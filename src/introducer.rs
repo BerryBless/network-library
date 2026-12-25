@@ -21,8 +21,13 @@ use tokio::sync::mpsc;
 use tokio::time::{timeout, timeout_at};
 
 pub(crate) const VERSION: u32 = 1;
+/// 같은 신원으로 다른 접속이 들어와 기존 접속을 밀어낼 때 쓰는 종료 코드
+pub(crate) const REPLACED_CODE: u32 = 1;
+pub(crate) const REPLACED_REASON: &[u8] = b"replaced";
 /// 몰아서 부를 수 있는 횟수. 이후에는 초당 한 번이다.
 const CALLS: f32 = 10.0;
+/// 중계 토큰 버킷 최소 버스트. QUIC 초기 핸드셰이크 패킷(1200B 패딩)과 표준 MTU가 통과해야 한다.
+const RELAY_MIN_BURST: f32 = 2048.0;
 
 #[derive(Serialize, Deserialize)]
 pub(crate) enum ToServer {
@@ -97,6 +102,16 @@ pub fn dev_server_config(cert_file: &Path, key_file: &Path) -> Result<ServerConf
     with_identities(dev_pair(cert_file, key_file)?)
 }
 
+/// 파일 없이 메모리에서 바로 만드는 일회용 소개 서버 설정과 DER 인증서. 시험·임시 로컬 서버용이다.
+pub fn ephemeral_server_config() -> Result<(ServerConfig, Vec<u8>), Error> {
+    let made = rcgen::generate_simple_self_signed(vec!["localhost".into()])?;
+    let cert = made.cert.der().clone();
+    let cert_bytes = cert.as_ref().to_vec();
+    let key: PrivateKeyDer<'static> = made.signing_key.serialize_der().try_into()?;
+    let config = with_identities((vec![cert], key))?;
+    Ok((config, cert_bytes))
+}
+
 fn with_identities((chain, key): (Vec<CertificateDer<'static>>, PrivateKeyDer<'static>)) -> Result<ServerConfig, Error> {
     let tls = rustls::ServerConfig::builder_with_provider(crypto())
         .with_protocol_versions(&[&TLS13])?
@@ -142,7 +157,7 @@ impl Introducer {
         client.local = local;
         let _ = client.out.try_send(ToClient::Welcome { you: client.addr() });
         if let Some(old) = self.clients.lock().unwrap().insert(me, client) {
-            old.conn.close(1u32.into(), b"replaced");
+            old.conn.close(REPLACED_CODE.into(), REPLACED_REASON);
         }
         let _leave = Leave(self, me, session);
 
@@ -192,24 +207,41 @@ impl Introducer {
     }
 
     fn call(&self, me: PeerId, to: PeerId) {
-        let mut clients = self.clients.lock().unwrap();
-        let now = Instant::now();
-        let mutual = clients.get_mut(&to).and_then(|c| c.calling.remove(&me)).is_some_and(|t| now - t < RING);
-        let Some(caller) = clients.get_mut(&me) else { return };
-        caller.calling.retain(|_, t| now - *t < RING);
-        if !mutual {
-            caller.calling.insert(to, now);
-            let caller_out = caller.out.clone();
-            let rang = me != to && clients.get(&to).is_some_and(|c| c.out.try_send(ToClient::Ring { from: me }).is_ok());
-            if !rang {
-                let _ = caller_out.try_send(ToClient::No { peer: to, found: false });
+        let matched = {
+            let mut clients = self.clients.lock().unwrap();
+            let now = Instant::now();
+            let mutual = clients.get_mut(&to).and_then(|c| c.calling.remove(&me)).is_some_and(|t| now - t < RING);
+            let Some(caller) = clients.get_mut(&me) else { return };
+            caller.calling.retain(|_, t| now - *t < RING);
+            if !mutual {
+                let rang = me != to && clients.get(&to).is_some_and(|c| c.out.try_send(ToClient::Ring { from: me }).is_ok());
+                if rang {
+                    if let Some(caller) = clients.get_mut(&me) {
+                        caller.calling.insert(to, now);
+                    }
+                } else if let Some(caller) = clients.get(&me) {
+                    let _ = caller.out.try_send(ToClient::No { peer: to, found: false });
+                }
+                return;
             }
+            let (a, b) = (&clients[&me], &clients[&to]);
+            (a.out.clone(), b.out.clone(), a.addr().ip(), b.addr().ip(), b.addrs_for(a), a.addrs_for(b))
+        };
+        let (a_out, b_out, a_ip, b_ip, addrs_for_a, addrs_for_b) = matched;
+        if a_out.is_closed() || b_out.is_closed() {
+            let _ = a_out.try_send(ToClient::No { peer: to, found: false });
+            let _ = b_out.try_send(ToClient::No { peer: me, found: false });
             return;
         }
-        let (a, b) = (&clients[&me], &clients[&to]);
-        let relay = self.relay.as_ref().and_then(|r| self.open_relay(r, a.addr().ip(), b.addr().ip()));
-        let _ = a.out.try_send(ToClient::Go { peer: to, addrs: b.addrs_for(a), relay: relay.map(|r| r[0]) });
-        let _ = b.out.try_send(ToClient::Go { peer: me, addrs: a.addrs_for(b), relay: relay.map(|r| r[1]) });
+        // UDP 포트 바인드는 전역 clients 락 밖에서 수행한다
+        let relay = self.relay.as_ref().and_then(|r| self.open_relay(r, a_ip, b_ip));
+        let sent_a = a_out.try_send(ToClient::Go { peer: to, addrs: addrs_for_a, relay: relay.map(|r| r[0]) }).is_ok();
+        let sent_b = b_out.try_send(ToClient::Go { peer: me, addrs: addrs_for_b, relay: relay.map(|r| r[1]) }).is_ok();
+        if !sent_a && sent_b {
+            let _ = b_out.try_send(ToClient::No { peer: me, found: false });
+        } else if sent_a && !sent_b {
+            let _ = a_out.try_send(ToClient::No { peer: to, found: false });
+        }
     }
 
     /// 두 사람이 각자 두드릴 주소. 포트가 없으면 중계 없이 간다.
@@ -246,17 +278,34 @@ fn is_private(ip: IpAddr) -> bool {
 }
 
 /// 한 소켓으로 온 것을 다른 소켓으로 내보낸다. 소개받은 IP에서 처음 온 주소만 상대한다.
-/// 둘이 다 오지 않으면 5초, 다 왔으면 15초 조용할 때 끝난다. 남이 보낸 것은 치지 않는다.
+/// 둘이 다 오지 않으면 5초, 다 왔으면 어느 한쪽이라도 15초 조용할 때 끝난다. 남이 보낸 것은 치지 않는다.
 async fn carry(sa: UdpSocket, a: IpAddr, sb: UdpSocket, b: IpAddr, rate: f32) {
+    carry_with_timeouts(sa, a, sb, b, rate, Duration::from_secs(5), Duration::from_secs(15)).await;
+}
+
+async fn carry_with_timeouts(
+    sa: UdpSocket,
+    a: IpAddr,
+    sb: UdpSocket,
+    b: IpAddr,
+    rate: f32,
+    join_timeout: Duration,
+    idle_timeout: Duration,
+) {
     let sides = [(sa, a), (sb, b)];
     let mut addrs: [Option<SocketAddr>; 2] = [None; 2];
-    let mut budget = [(rate, Instant::now()); 2];
+    let max_burst = (rate / 5.0).max(RELAY_MIN_BURST);
+    let mut budget = [(max_burst, Instant::now()); 2];
     let mut bufs = [[0u8; 2048]; 2];
     let [buf_a, buf_b] = &mut bufs;
-    let mut heard = tokio::time::Instant::now();
+    let started = tokio::time::Instant::now();
+    let mut last_heard: [Option<tokio::time::Instant>; 2] = [None; 2];
     loop {
-        let limit = if addrs.iter().all(Option::is_some) { 15 } else { 5 };
-        let got = timeout_at(heard + Duration::from_secs(limit), async {
+        let deadline = match (last_heard[0], last_heard[1]) {
+            (Some(t0), Some(t1)) => t0.min(t1) + idle_timeout,
+            _ => started + join_timeout,
+        };
+        let got = timeout_at(deadline, async {
             tokio::select! {
                 r = sides[0].0.recv_from(buf_a) => (0, r),
                 r = sides[1].0.recv_from(buf_b) => (1, r),
@@ -268,9 +317,9 @@ async fn carry(sa: UdpSocket, a: IpAddr, sb: UdpSocket, b: IpAddr, rate: f32) {
         if from.ip().to_canonical() != sides[i].1 || *addrs[i].get_or_insert(from) != from {
             continue;
         }
-        heard = tokio::time::Instant::now();
+        last_heard[i] = Some(tokio::time::Instant::now());
         let (left, at) = &mut budget[i];
-        *left = (*left + at.elapsed().as_secs_f32() * rate).min(rate / 5.0);
+        *left = (*left + at.elapsed().as_secs_f32() * rate).min(max_burst);
         *at = Instant::now();
         if *left < n as f32 {
             continue;
@@ -280,5 +329,53 @@ async fn carry(sa: UdpSocket, a: IpAddr, sb: UdpSocket, b: IpAddr, rate: f32) {
             let data = if i == 0 { &buf_a[..n] } else { &buf_b[..n] };
             let _ = sides[1 - i].0.try_send_to(data, to);
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn relay_allows_quic_sized_packet_even_at_low_rate_and_stops_when_one_side_goes_silent() {
+        let lo: IpAddr = "127.0.0.1".parse().unwrap();
+        let sa = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let sb = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let (addr_a, addr_b) = (sa.local_addr().unwrap(), sb.local_addr().unwrap());
+
+        // 초당 4KB로 낮게 잡아도 1200B QUIC 초기 패킷이 최소 버스트(2048B)로 통과해야 한다
+        let relay = tokio::spawn(carry_with_timeouts(
+            sa,
+            lo,
+            sb,
+            lo,
+            4_096.0,
+            Duration::from_millis(500),
+            Duration::from_millis(250),
+        ));
+
+        let ca = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let cb = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        ca.send_to(b"init-a", addr_a).await.unwrap();
+        tokio::time::sleep(Duration::from_millis(20)).await;
+        cb.send_to(b"init-b", addr_b).await.unwrap();
+        let mut buf = [0u8; 2048];
+        let (n, _) = timeout(Duration::from_secs(1), ca.recv_from(&mut buf)).await.unwrap().unwrap();
+        assert_eq!(&buf[..n], b"init-b");
+
+        let quic_initial = vec![0x5Au8; 1200];
+        ca.send_to(&quic_initial, addr_a).await.unwrap();
+        let (n, _) = timeout(Duration::from_secs(1), cb.recv_from(&mut buf)).await.unwrap().unwrap();
+        assert_eq!(n, 1200);
+
+        // 한쪽(ca)만 계속 보내고 cb가 침묵하면 idle_timeout 뒤 중계가 종료되어야 한다
+        let flood = tokio::spawn(async move {
+            for _ in 0..20 {
+                let _ = ca.send_to(b"ping", addr_a).await;
+                tokio::time::sleep(Duration::from_millis(30)).await;
+            }
+        });
+        timeout(Duration::from_secs(1), relay).await.expect("한쪽 침묵 시 중계 종료").unwrap();
+        flood.abort();
     }
 }

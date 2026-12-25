@@ -1,6 +1,6 @@
 use quinn::congestion::{Controller, ControllerFactory, CubicConfig};
 use quinn::TransportConfig;
-use std::net::{SocketAddr, UdpSocket};
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr, UdpSocket};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -67,7 +67,7 @@ pub(crate) fn game_transport() -> TransportConfig {
     t.congestion_controller_factory(Arc::new(GameCongestionFactory(Arc::new(CubicConfig::default()))));
     t.max_idle_timeout(Some(Duration::from_secs(10).try_into().unwrap()));
     t.keep_alive_interval(Some(Duration::from_secs(3)));
-    // 막히면 오래된 데이터그램부터 버린다
+    // QUIC 데이터그램 송신 버퍼 한도. 만료와 최신 교체는 Peer의 전송 줄이 직접 다룬다.
     t.datagram_send_buffer_size(16 * 1024);
     t
 }
@@ -79,4 +79,14 @@ pub fn udp(addr: SocketAddr) -> std::io::Result<UdpSocket> {
     s.set_send_buffer_size(8 << 20)?;
     s.bind(&addr.into())?;
     Ok(s.into())
+}
+
+/// 상대 주소에 맞는 로컬 UDP 소켓. 루프백 서버면 루프백에만 열어 Windows 방화벽 창이 뜨지 않게 한다.
+pub fn udp_for(server: SocketAddr) -> std::io::Result<UdpSocket> {
+    let ip: IpAddr = match server.ip() {
+        ip if ip.is_loopback() => ip,
+        IpAddr::V4(_) => Ipv4Addr::UNSPECIFIED.into(),
+        IpAddr::V6(_) => Ipv6Addr::UNSPECIFIED.into(),
+    };
+    udp((ip, 0).into())
 }

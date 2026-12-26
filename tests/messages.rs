@@ -1,4 +1,4 @@
-use network_library::quinn::{Connection, Endpoint, EndpointConfig, TokioRuntime};
+use network_library::quinn::{Connection, ConnectionError, Endpoint, EndpointConfig, TokioRuntime};
 use network_library::{
     dev_cert, relay, trust, udp, Closed, Config, Event, Lane, Mode, Peer, SendError, MAX_MESSAGE, MAX_UNRELIABLE,
 };
@@ -198,4 +198,203 @@ async fn unreliable_buffer_does_not_block_reliable_and_arc_finish_works() {
     let (saw_combat, closed) = read.await.unwrap();
     assert!(saw_combat);
     assert_eq!(closed, Some(Closed::ByPeer { code: 9, reason: "종료".into() }));
+}
+
+/// QUIC 송신 버퍼를 채운다. 레인 번호가 범위 밖인 조각이라 받는 쪽은 버린다.
+fn fill_send_buffer(conn: &Connection) {
+    loop {
+        let room = conn.datagram_send_buffer_space().min(1000);
+        if room < 100 {
+            return;
+        }
+        conn.send_datagram(vec![0xEE; room].into()).unwrap();
+    }
+}
+
+/// `first`가 보낸 것을 전송 태스크가 집어 들고 QUIC 버퍼에 자리가 나기를 기다리는 틈에 `meanwhile`을 한다.
+/// 스레드가 하나인 런타임은 깨어난 순서대로 돌리므로, 전송 태스크(막힘) → QUIC(자리를 냄) → `meanwhile` →
+/// 전송 태스크(들고 있던 조각을 보냄) 순서가 된다. 혼잡한 회선에서 가끔 겹치는 순간을 매번 만든다.
+async fn while_blocked(peer: &Arc<Peer>, first: impl FnOnce(&Peer), meanwhile: impl FnOnce(&Peer) + Send + 'static) {
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    first(peer);
+    fill_send_buffer(peer.connection());
+    let p = peer.clone();
+    tokio::spawn(async move { meanwhile(&p) }).await.unwrap();
+}
+
+/// 더 오는 것이 없을 때까지 받은 (레인, 번호, 본문)
+async fn receive_all(peer: &Peer) -> Vec<(u8, u32, Vec<u8>)> {
+    let mut got = vec![];
+    while let Ok(Some(m)) = tokio::time::timeout(Duration::from_millis(300), peer.recv()).await {
+        got.push((m.lane, m.number, m.data.to_vec()));
+    }
+    got
+}
+
+#[tokio::test]
+async fn the_newest_value_arrives_whole_when_it_replaces_one_being_sent() {
+    let (a, b, _ends) = pair("replace", 0.0, 0.0).await;
+    let (a, b) = (Arc::new(Peer::new(a, &Config::default()).unwrap()), Peer::new(b, &Config::default()).unwrap());
+    // 짧게, 길게, 같게, 그리고 한쪽이 여러 조각일 때. 교체가 여러 번이어도 줄에는 하나만 남는다.
+    for (old, new, times) in [(1000, 200, 1), (200, 1000, 1), (200, 200, 1), (3000, 200, 1), (200, 3000, 1), (1000, 500, 50)] {
+        let before = a.status().replaced;
+        while_blocked(
+            &a,
+            move |a| {
+                a.send_replace(0, 7, vec![1; old], Mode::Unreliable).unwrap();
+            },
+            move |a| {
+                for i in (0..times).rev() {
+                    a.send_replace(0, 7, vec![2; new + i], Mode::Unreliable).unwrap();
+                }
+                assert_eq!(a.status().pending_unreliable, new);
+            },
+        )
+        .await;
+        let got = receive_all(&b).await;
+        assert_eq!(a.status().replaced - before, times as u64, "전송이 막힌 사이에 교체되어야 한다");
+        assert_eq!(got.last().map(|m| &m.2), Some(&vec![2; new]), "최신 값이 온전히 와야 한다: {old} → {new}");
+        for (_, _, data) in &got[..got.len() - 1] {
+            assert_eq!(*data, vec![1; old], "옛 값이 오더라도 온전해야 한다");
+        }
+        assert_eq!(a.status().pending_unreliable, 0);
+    }
+}
+
+#[tokio::test]
+async fn a_message_that_expires_while_being_sent_does_not_harm_the_next_one() {
+    for behind in [None, Some(Mode::Unreliable), Some(Mode::Reliable)] {
+        let (a, b, _ends) = pair("expire", 0.0, 0.0).await;
+        let mut config = lanes(&[(0, 1), (0, 1)]);
+        config.no_delay_ttl = Duration::from_millis(50);
+        let (a, b) = (Arc::new(Peer::new(a, &config).unwrap()), Peer::new(b, &config).unwrap());
+        while_blocked(
+            &a,
+            move |a| {
+                a.send(0, vec![1; 1000], Mode::NoDelay).unwrap();
+                if let Some(mode) = behind {
+                    a.send(0, vec![2; 5000], mode).unwrap();
+                }
+            },
+            |a| {
+                // 다른 태스크가 끼어들지 못하게 스레드째 재운다. 다른 레인으로 보내도 만료된 것은 모두 치운다.
+                std::thread::sleep(Duration::from_millis(60));
+                a.send(1, vec![3; 300], Mode::Unreliable).unwrap();
+                assert_eq!(a.status().expired, 1, "전송이 막힌 사이에 만료되어야 한다");
+            },
+        )
+        .await;
+        let got = receive_all(&b).await;
+        assert!(got.contains(&(1, 1, vec![3; 300])), "{behind:?}");
+        assert_eq!(got.contains(&(0, 2, vec![2; 5000])), behind.is_some(), "{behind:?}");
+        // 신뢰 전송도 계속된다
+        a.send(0, "계속", Mode::Reliable).unwrap();
+        assert_eq!(receive_all(&b).await.last().unwrap().2, "계속".as_bytes());
+        assert_eq!((a.status().pending_reliable, a.status().pending_unreliable), (0, 0));
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn replacing_from_many_threads_on_a_congested_line_breaks_nothing() {
+    let (a, b, _ends) = pair("storm", 0.0, 8.0).await;
+    let mut config = lanes(&[(0, 1), (0, 1), (1, 1)]);
+    config.no_delay_ttl = Duration::from_millis(15);
+    let (a, b) = (Arc::new(Peer::new(a, &config).unwrap()), Peer::new(b, &config).unwrap());
+
+    // 길이를 첫머리에 적어, 앞이 잘리거나 다른 메시지와 섞이면 드러나게 한다
+    let body = |len: usize| -> Vec<u8> { (len as u32).to_le_bytes().into_iter().chain((4..len).map(|i| (len + i) as u8)).collect() };
+    let read = tokio::spawn(async move {
+        let (mut whole, mut next) = (0, [0u32; 3]);
+        while let Some(m) = b.recv().await {
+            if m.reliable {
+                let lane = &mut next[m.lane as usize];
+                assert_eq!(m.data[..], lane.to_le_bytes(), "신뢰 메시지는 순서대로 모두 온다");
+                *lane += 1;
+            } else {
+                assert_eq!(m.data[..], body(m.data.len()), "온전하지 않은 메시지가 왔다");
+                whole += 1;
+            }
+        }
+        (whole, next)
+    });
+
+    let stop = Instant::now() + Duration::from_secs(1);
+    let senders = [1u32, 2, 3].map(|seed| {
+        let a = a.clone();
+        std::thread::spawn(move || {
+            let mut x = seed;
+            while Instant::now() < stop {
+                x = x.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+                let mode = if x >> 31 == 0 { Mode::NoDelay } else { Mode::Unreliable };
+                let (lane, data) = ((x >> 24) as u8 % 3, body(4 + (x >> 8) as usize % 4000));
+                // 넷 중 하나는 교체되지 않고 줄에서 만료된다. 줄이 차서 거절되는 것은 괜찮다.
+                let _ = match (x >> 20) % 4 {
+                    0 => a.send(lane, data, Mode::NoDelay),
+                    key => a.send_replace(lane, key.into(), data, mode),
+                };
+                std::thread::yield_now();
+            }
+        })
+    });
+    let mut sent = [0u32; 3];
+    while Instant::now() < stop {
+        for (lane, n) in sent.iter_mut().enumerate() {
+            a.send(lane as u8, n.to_le_bytes().to_vec(), Mode::Reliable).unwrap();
+            *n += 1;
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    for s in senders {
+        s.join().expect("보내는 쪽이 패닉하면 안 된다");
+    }
+    let s = a.status();
+    assert!(a.finish(0, "", Duration::from_secs(5)).await, "폭주가 끝난 뒤에도 전송이 살아 있어야 한다");
+    let (whole, got) = read.await.unwrap();
+    println!("교체 {}, 만료 {}, 온전히 도착 {whole}, 신뢰 {got:?}", s.replaced, s.expired);
+    assert_eq!(got, sent);
+    assert!(s.replaced > 100 && s.expired > 100 && whole > 10, "혼잡하지 않았거나 시험이 되지 않았다: {s:?}, {whole}");
+    assert_eq!((a.status().pending_reliable, a.status().pending_unreliable), (0, 0));
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_sender_that_cannot_go_on_closes_the_connection_instead_of_going_silent() {
+    let (a, b, _ends) = pair("refused", 0.0, 0.0).await;
+    let a = Peer::new(a, &Config::default()).unwrap();
+    a.send(0, "하나", Mode::Reliable).unwrap();
+    // 상대가 레인 스트림을 거절하면 전송 태스크는 더 할 일이 없어 끝난다
+    b.accept_uni().await.unwrap().stop(0u32.into()).unwrap();
+    let ends = async {
+        while a.send(0, "둘", Mode::Reliable).is_ok() {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        assert!(a.recv().await.is_none());
+        b.closed().await;
+    };
+    tokio::time::timeout(Duration::from_secs(3), ends).await.expect("보내지 못하는 연결이 살아 있으면 안 된다");
+    assert!(matches!(a.closed(), Some(Closed::Lost(_))), "{:?}", a.closed());
+    assert_eq!(a.send(0, "셋", Mode::Reliable), Err(SendError::Closed));
+}
+
+#[tokio::test]
+async fn a_message_that_breaks_the_protocol_ends_as_lost_on_the_side_that_found_it() {
+    let (a, b, _ends) = pair("broken", 0.0, 0.0).await;
+    let b = Peer::new(b, &Config::default()).unwrap();
+    let mut s = a.open_uni().await.unwrap();
+    s.write_all(&[0, 9, 9]).await.unwrap();
+    s.finish().unwrap();
+    assert!(b.recv().await.is_none());
+    assert!(matches!(b.closed(), Some(Closed::Lost(_))), "앱이 닫은 것이 아니다: {:?}", b.closed());
+}
+
+#[tokio::test]
+async fn closing_a_closed_connection_keeps_the_reason() {
+    let (a, b, _ends) = pair("twice", 0.0, 0.0).await;
+    let (a, b) = (Peer::new(a, &Config::default()).unwrap(), Peer::new(b, &Config::default()).unwrap());
+    a.close(3, "나감");
+    b.connection().closed().await;
+    b.close(0, ""); // `Peer`를 버릴 때도 이렇게 닫는다
+    assert!(matches!(b.connection().close_reason(), Some(ConnectionError::ApplicationClosed(_))));
+    assert!(a.recv().await.is_none() && b.recv().await.is_none());
+    assert_eq!(a.closed(), Some(Closed::ByUs));
+    assert_eq!(b.closed(), Some(Closed::ByPeer { code: 3, reason: "나감".into() }));
 }

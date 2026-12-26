@@ -8,7 +8,7 @@ use bytes::{BufMut, Bytes, BytesMut};
 use quinn::{Connection, ConnectionError, RecvStream, SendDatagramError, SendStream, VarInt};
 use std::collections::{BTreeMap, HashMap, VecDeque};
 use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
-use std::sync::{Arc, Mutex, OnceLock};
+use std::sync::{Arc, Mutex, MutexGuard, OnceLock, PoisonError};
 use std::time::{Duration, Instant};
 use tokio::sync::mpsc::{unbounded_channel, UnboundedReceiver, UnboundedSender};
 use tokio::sync::{Notify, OwnedSemaphorePermit, Semaphore};
@@ -29,6 +29,10 @@ const BYE: u8 = 0xFF;
 const BYE_ACK: u8 = 0xFE;
 /// 규약 위반 종료 코드. 앱의 코드는 u32라 겹치지 않는다.
 const BROKEN: u64 = 1 << 32;
+/// 우리 전송 태스크가 멈춰 닫는다는 종료 코드. 이 코드를 모르는 옛 상대도 u32를 넘으므로 `Closed::Lost`로 받는다.
+const STALLED: u64 = BROKEN + 1;
+/// 상대가 `BROKEN`으로 닫았거나 우리 스트림을 거절했을 때의 이유
+const UNREADABLE: &str = "상대가 우리 메시지를 읽지 못했습니다";
 /// 메시지 하나가 받은 줄에서 본문 말고 차지하는 것으로 치는 크기
 const OVERHEAD: usize = 64;
 
@@ -100,7 +104,7 @@ impl std::error::Error for SendError {}
 pub enum Closed {
     ByPeer { code: u32, reason: String },
     ByUs,
-    /// 시한 초과, 규약 위반 등
+    /// 시한 초과, 규약 위반, 전송 태스크 멈춤 등
     Lost(String),
 }
 
@@ -161,6 +165,13 @@ struct Out {
     replace_key: Option<u64>,
 }
 
+impl Out {
+    /// 아직 내보내지 않은 바이트
+    fn left(&self) -> usize {
+        self.data.len().saturating_sub(self.sent)
+    }
+}
+
 struct LaneQueue {
     priority: u8,
     cost: u64,
@@ -189,6 +200,7 @@ enum Piece {
 
 struct DatagramPiece {
     lane: usize,
+    number: u32,
     data: Bytes,
     payload_len: usize,
     deadline: Option<Instant>,
@@ -217,11 +229,18 @@ impl Queue {
 
     fn purge_expired(&mut self, now: Instant) {
         for l in &mut self.lanes {
-            while l.out.front().is_some_and(|m| m.sent == 0 && m.deadline.is_some_and(|d| d <= now)) {
-                self.unreliable -= l.out.pop_front().unwrap().data.len();
+            while let Some(m) = l.out.front().filter(|m| m.sent == 0 && m.deadline.is_some_and(|d| d <= now)) {
+                self.unreliable = self.unreliable.saturating_sub(m.left());
                 self.expired += 1;
+                l.out.pop_front();
             }
         }
+    }
+
+    /// 합계를 줄에 실제로 남은 것으로 다시 센다. 패닉으로 반쯤 고쳐진 합계를 그대로 쓰면 빈 줄도 찼다고 막는다.
+    fn recount(&mut self) {
+        let left = |reliable| self.lanes.iter().flat_map(|l| &l.out).filter(|m| m.reliable == reliable).map(Out::left).sum();
+        (self.reliable, self.unreliable) = (left(true), left(false));
     }
 
     /// 같은 키로 대기 중인 미전송 비신뢰 메시지의 현재 바이트 길이를 돌려준다
@@ -248,7 +267,7 @@ impl Queue {
                 if let Some(existing) =
                     l.out.iter_mut().rev().find(|m| !m.reliable && m.sent == 0 && m.replace_key == Some(key))
                 {
-                    self.unreliable = self.unreliable - existing.data.len() + data.len();
+                    self.unreliable = self.unreliable.saturating_sub(existing.data.len()) + data.len();
                     existing.data = data;
                     existing.number = number;
                     existing.deadline = deadline;
@@ -293,17 +312,18 @@ impl Queue {
         (b.freeze(), end - m.sent, m.deadline)
     }
 
-    /// 다음에 내보낼 조각. 줄에서 빼는 것은 `sent`가 한다.
-    fn next(&mut self, now: Instant, max_datagram: usize) -> Option<(usize, Piece)> {
+    /// 다음에 내보낼 조각과 그것을 잘라 낸 메시지의 레인, 번호. 줄에서 빼는 것은 `sent`가 한다.
+    fn next(&mut self, now: Instant, max_datagram: usize) -> Option<(usize, u32, Piece)> {
         self.purge_expired(now);
         let lanes = self.lanes.iter_mut().enumerate().filter(|(_, l)| !l.out.is_empty());
         let (i, l) = lanes.min_by_key(|(_, l)| (l.priority, l.used))?;
-        let m = l.out.front_mut().unwrap();
+        let m = l.out.front_mut()?;
+        let number = m.number;
         if m.reliable {
-            return Some((i, Piece::Stream(m.data.slice(m.sent..m.data.len().min(m.sent + CHUNK)))));
+            return Some((i, number, Piece::Stream(m.data.slice(m.sent..m.data.len().min(m.sent + CHUNK)))));
         }
         let (dg, n, deadline) = Self::build_datagram(i, m, max_datagram);
-        Some((i, Piece::Datagram(dg, n, deadline)))
+        Some((i, number, Piece::Datagram(dg, n, deadline)))
     }
 
     /// 신뢰 스트림이 흐름 제어로 대기하는 동안 굶지 않도록 보낼 수 있는 다음 비신뢰 조각을 고른다
@@ -314,37 +334,39 @@ impl Queue {
             .enumerate()
             .filter(|(_, l)| l.out.front().is_some_and(|m| !m.reliable));
         let (i, l) = lanes.min_by_key(|(_, l)| (l.priority, l.used))?;
-        let m = l.out.front_mut().unwrap();
+        let m = l.out.front_mut()?;
+        let number = m.number;
         let (data, payload_len, deadline) = Self::build_datagram(i, m, max_datagram);
-        Some(DatagramPiece { lane: i, data, payload_len, deadline })
+        Some(DatagramPiece { lane: i, number, data, payload_len, deadline })
     }
 
-    fn sent(&mut self, lane: usize, n: usize) {
+    /// 나간 조각만큼 줄에서 뺀다. 조각이 나가는 동안에는 잠금이 풀려 있어, 그것을 잘라 낸 메시지가 최신 값으로
+    /// 교체되거나 만료로 치워졌을 수 있다. 그때 맨 앞은 아직 하나도 나가지 않은 다른 메시지이므로 건드리지 않는다.
+    fn sent(&mut self, lane: usize, number: u32, n: usize) {
         let l = &mut self.lanes[lane];
-        let m = l.out.front_mut().unwrap();
-        m.sent += n;
-        *if m.reliable { &mut self.reliable } else { &mut self.unreliable } -= n;
         self.clock.insert(l.priority, l.used);
         l.used += (n + OVERHEAD) as u64 * l.cost;
-        if m.sent == m.data.len() {
+        let Some(m) = l.out.front_mut().filter(|m| m.number == number) else { return };
+        m.sent += n;
+        let total = if m.reliable { &mut self.reliable } else { &mut self.unreliable };
+        *total = total.saturating_sub(n);
+        if m.left() == 0 {
             l.out.pop_front();
         }
     }
 
-    /// 길의 한도가 줄어 조각이 더는 들어가지 않는 비신뢰 메시지를 버린다
-    fn abandon(&mut self, lane: usize) {
-        if let Some(m) = self.lanes[lane].out.pop_front() {
-            self.unreliable -= m.data.len() - m.sent;
-        }
+    /// 길의 한도가 줄어 조각이 더는 들어가지 않는 비신뢰 메시지를 버린다. 이미 맨 앞이 아니면 아무것도 하지 않는다.
+    fn abandon(&mut self, lane: usize, number: u32) -> bool {
+        let out = &mut self.lanes[lane].out;
+        let Some(m) = out.front().filter(|m| m.number == number) else { return false };
+        self.unreliable = self.unreliable.saturating_sub(m.left());
+        out.pop_front();
+        true
     }
 
     /// 대기 중 만료된 `NoDelay` 메시지를 버리고 통계를 올린다
-    fn abandon_expired(&mut self, lane: usize) {
-        if self.lanes[lane].out.front().is_some_and(|m| !m.reliable) {
-            let m = self.lanes[lane].out.pop_front().unwrap();
-            self.unreliable -= m.data.len() - m.sent;
-            self.expired += 1;
-        }
+    fn abandon_expired(&mut self, lane: usize, number: u32) {
+        self.expired += self.abandon(lane, number) as u64;
     }
 }
 
@@ -365,6 +387,19 @@ struct Inner {
     closed: OnceLock<Closed>,
     /// 우리 작별 인사를 상대가 다 받았다
     delivered: AtomicBool,
+}
+
+impl Inner {
+    /// 전송 줄을 잠근다. 잠금을 쥔 채 누가 패닉해 오염됐으면 합계를 바로잡고 이어 쓴다.
+    /// 오염을 그대로 두면 그 뒤의 모든 `send`와 `status`, 전송 태스크가 함께 패닉한다.
+    fn lock_queue(&self) -> MutexGuard<'_, Queue> {
+        self.queue.lock().unwrap_or_else(|poisoned| {
+            let mut q = poisoned.into_inner();
+            q.recount();
+            self.queue.clear_poison();
+            q
+        })
+    }
 }
 
 /// 메시지를 주고받는 연결. 버리면 바로 닫히고 아직 나가지 못한 것은 사라진다.
@@ -397,7 +432,7 @@ impl Peer {
             delivered: AtomicBool::new(false),
         });
         let room = Arc::new(Semaphore::new(config.recv_buffer.max(MAX_MESSAGE + OVERHEAD).min(u32::MAX as usize)));
-        tokio::spawn(write(inner.clone()));
+        tokio::spawn(keep_writing(inner.clone()));
         tokio::spawn(read(inner.clone(), Inbox { from, room, tx: inbox }));
         Ok(Peer { inner, inbox: None.into() })
     }
@@ -417,7 +452,7 @@ impl Peer {
         if data.len() > MAX_MESSAGE {
             return Err(SendError::TooLarge);
         }
-        let mut q = self.inner.queue.lock().unwrap();
+        let mut q = self.inner.lock_queue();
         if q.bye.is_some() || self.inner.conn.close_reason().is_some() {
             return Err(SendError::Closed);
         }
@@ -434,7 +469,7 @@ impl Peer {
         } else {
             q.purge_expired(now);
             let old = replace_key.and_then(|k| q.replaceable_len(lane, k)).unwrap_or(0);
-            if q.unreliable - old + data.len() > self.inner.unreliable_send_buffer {
+            if q.unreliable.saturating_sub(old) + data.len() > self.inner.unreliable_send_buffer {
                 return Err(SendError::Full);
             }
         }
@@ -456,7 +491,7 @@ impl Peer {
         let path = self.inner.conn.stats().path;
         let now = Instant::now();
         let loss = {
-            let mut t = self.inner.loss.lock().unwrap();
+            let mut t = self.inner.loss.lock().unwrap_or_else(PoisonError::into_inner);
             let ds = path.sent_packets.saturating_sub(t.sent);
             let dl = path.lost_packets.saturating_sub(t.lost);
             if now.duration_since(t.at) >= Duration::from_secs(1) && ds > 0 {
@@ -471,7 +506,7 @@ impl Peer {
                 t.recent
             }
         };
-        let q = self.inner.queue.lock().unwrap();
+        let q = self.inner.lock_queue();
         let rate = (path.cwnd as f64 / path.rtt.as_secs_f64().max(0.0001)) as u64;
         Status {
             rtt: path.rtt,
@@ -496,12 +531,15 @@ impl Peer {
 
     /// 바로 닫는다. 아직 나가지 못한 것은 사라진다.
     pub fn close(&self, code: u32, reason: &str) {
-        self.inner.conn.close(code.into(), reason.as_bytes());
+        // 이미 닫힌 연결을 또 닫으면 quinn이 기억하는 이유가 "우리가 닫음"으로 바뀌어, 상대가 닫은 것도 `ByUs`로 보인다
+        if self.inner.conn.close_reason().is_none() {
+            self.inner.conn.close(code.into(), reason.as_bytes());
+        }
     }
 
     /// 줄에 있는 신뢰 메시지를 모두 전한 뒤 닫는다. 시한 안에 상대가 다 받았으면 true.
     pub async fn finish(&self, code: u32, reason: &str, limit: Duration) -> bool {
-        self.inner.queue.lock().unwrap().bye.get_or_insert((code, reason.chars().take(60).collect()));
+        self.inner.lock_queue().bye.get_or_insert((code, reason.chars().take(60).collect()));
         self.inner.wake.notify_one();
         let _ = tokio::time::timeout(limit, self.inner.conn.closed()).await;
         self.close(code, reason);
@@ -534,20 +572,48 @@ async fn wait_deadline(deadline: Option<Instant>) {
     }
 }
 
+/// 데이터그램 조각 하나를 넘기고 정산한다. 시한이 먼저 지나면 그 메시지를 버린다. 보낼 것이 없으면 끝나지 않는다.
+/// 도중에 그만두면 아무것도 보내지 않은 것이다. 연결이 끊겼으면 None.
+async fn send_datagram(inner: &Inner, piece: Option<DatagramPiece>) -> Option<()> {
+    let Some(p) = piece else { return std::future::pending().await };
+    tokio::select! {
+        biased;
+        r = inner.conn.send_datagram_wait(p.data) => match r {
+            Ok(()) => inner.lock_queue().sent(p.lane, p.number, p.payload_len),
+            Err(SendDatagramError::ConnectionLost(_)) => return None,
+            Err(_) => _ = inner.lock_queue().abandon(p.lane, p.number),
+        },
+        _ = wait_deadline(p.deadline) => inner.lock_queue().abandon_expired(p.lane, p.number),
+    }
+    Some(())
+}
+
+/// 전송 태스크를 띄우고 지켜본다. 연결은 살아 있는데 전송이 끝나면(패닉 포함) 연결을 닫는다. 닫지 않으면 keep-alive가
+/// 연결을 붙들고 있어, 아무것도 나가지 않는데 양쪽 다 끊김 사건을 받지 못한다.
+async fn keep_writing(inner: Arc<Inner>) {
+    let end = tokio::spawn(write(inner.clone())).await;
+    if inner.conn.close_reason().is_none() {
+        // 패닉이 아니면 상대가 스트림을 거절한 것이다. 상대는 곧 `BROKEN`으로 닫으므로 그때와 같은 이유를 적는다.
+        let why = end.err().map_or(UNREADABLE.into(), |e| format!("전송이 멈췄습니다: {e}"));
+        let _ = inner.closed.set(Closed::Lost(why));
+        inner.conn.close(VarInt::from_u64(STALLED).unwrap(), b"sender stopped");
+    }
+}
+
 async fn write(inner: Arc<Inner>) -> Option<()> {
     let conn = &inner.conn;
     let mut streams: Vec<Option<SendStream>> = Vec::new();
-    streams.resize_with(inner.queue.lock().unwrap().lanes.len(), || None);
+    streams.resize_with(inner.lock_queue().lanes.len(), || None);
     let mut last_window = 0u64;
     loop {
         let max = conn.max_datagram_size().unwrap_or(0);
         let (next, fallback_dg, bye) = {
-            let mut q = inner.queue.lock().unwrap();
+            let mut q = inner.lock_queue();
             let next = q.next(Instant::now(), max);
-            let fallback_dg = matches!(next, Some((_, Piece::Stream(_)))).then(|| q.next_datagram(max)).flatten();
+            let fallback_dg = matches!(next, Some((_, _, Piece::Stream(_)))).then(|| q.next_datagram(max)).flatten();
             (next, fallback_dg, q.bye.clone())
         };
-        let Some((lane, piece)) = next else {
+        let Some((lane, number, piece)) = next else {
             if let Some((code, reason)) = bye {
                 return goodbye(conn, streams, code, &reason).await;
             }
@@ -567,53 +633,24 @@ async fn write(inner: Arc<Inner>) -> Option<()> {
                 }
                 if streams[lane].is_none() {
                     let mut s = conn.open_uni().await.ok()?;
-                    let priority = inner.queue.lock().unwrap().lanes[lane].priority;
+                    let priority = inner.lock_queue().lanes[lane].priority;
                     s.set_priority(-(priority as i32)).ok()?;
                     s.write_all(&[lane as u8]).await.ok()?;
                     streams[lane] = Some(s);
                 }
-                let dg_lane = fallback_dg.as_ref().map(|d| d.lane);
-                let dg_len = fallback_dg.as_ref().map(|d| d.payload_len).unwrap_or(0);
-                let dg_deadline = fallback_dg.as_ref().and_then(|d| d.deadline);
-                let dg_data = fallback_dg.map(|d| d.data);
                 // biased로 신뢰 스트림이 바로 나갈 수 있으면 우선권을 지키고, 흐름 제어로 막힌 경우에만 대기 중인 비신뢰 데이터그램을 보낸다
                 tokio::select! {
                     biased;
-                    n = streams[lane].as_mut().unwrap().write(&data) => inner.queue.lock().unwrap().sent(lane, n.ok()?),
-                    r = async {
-                        match dg_data {
-                            Some(d) => conn.send_datagram_wait(d).await,
-                            None => std::future::pending().await,
-                        }
-                    } => {
-                        let dg_lane = dg_lane.unwrap();
-                        let mut q = inner.queue.lock().unwrap();
-                        match r {
-                            Ok(()) => q.sent(dg_lane, dg_len),
-                            Err(SendDatagramError::ConnectionLost(_)) => return None,
-                            Err(_) => q.abandon(dg_lane),
-                        }
-                    }
-                    _ = wait_deadline(dg_deadline) => {
-                        if let Some(dg_lane) = dg_lane {
-                            inner.queue.lock().unwrap().abandon_expired(dg_lane);
-                        }
-                    }
+                    n = streams[lane].as_mut().unwrap().write(&data) => inner.lock_queue().sent(lane, number, n.ok()?),
+                    r = send_datagram(&inner, fallback_dg) => r?,
                     _ = inner.wake.notified() => {}
                 }
             }
-            Piece::Datagram(data, n, deadline) => {
+            Piece::Datagram(data, payload_len, deadline) => {
+                let piece = DatagramPiece { lane, number, data, payload_len, deadline };
                 tokio::select! {
                     biased;
-                    r = conn.send_datagram_wait(data) => {
-                        let mut q = inner.queue.lock().unwrap();
-                        match r {
-                            Ok(()) => q.sent(lane, n),
-                            Err(SendDatagramError::ConnectionLost(_)) => return None,
-                            Err(_) => q.abandon(lane),
-                        }
-                    }
-                    _ = wait_deadline(deadline) => inner.queue.lock().unwrap().abandon_expired(lane),
+                    r = send_datagram(&inner, Some(piece)) => r?,
                     _ = inner.wake.notified() => {}
                 }
             }
@@ -686,7 +723,11 @@ async fn read(inner: Arc<Inner>, inbox: Inbox) {
                         inner.delivered.store(true, Relaxed);
                         conn.close(0u32.into(), b"");
                     }
-                    Ok(End::Broken) | Err(_) => conn.close(VarInt::from_u64(BROKEN).unwrap(), b"broken message"),
+                    // 상대의 전송 태스크가 메시지 도중에 죽어도 여기로 온다. 앱이 닫은 것이 아니므로 `ByUs`로 두지 않는다.
+                    Ok(End::Broken) | Err(_) => {
+                        let _ = inner.closed.set(Closed::Lost("상대의 메시지를 읽지 못했습니다".into()));
+                        conn.close(VarInt::from_u64(BROKEN).unwrap(), b"broken message");
+                    }
                     Ok(End::Lost) => {}
                 }
                 if let Some((_, code, reason)) = bye.take_if(|b| b.0 == ended) {
@@ -708,7 +749,8 @@ async fn read(inner: Arc<Inner>, inbox: Inbox) {
     let why = inner.closed.get_or_init(|| match error {
         ConnectionError::ApplicationClosed(c) => match u32::try_from(c.error_code.into_inner()) {
             Ok(code) => Closed::ByPeer { code, reason: String::from_utf8_lossy(&c.reason).into() },
-            Err(_) => Closed::Lost("상대가 우리 메시지를 읽지 못했습니다".into()),
+            Err(_) if c.error_code.into_inner() == STALLED => Closed::Lost("상대의 전송이 멈췄습니다".into()),
+            Err(_) => Closed::Lost(UNREADABLE.into()),
         },
         ConnectionError::LocallyClosed => Closed::ByUs,
         e => Closed::Lost(e.to_string()),
@@ -817,12 +859,12 @@ mod tests {
     fn drain(q: &mut Queue, bytes: usize) -> Vec<usize> {
         let mut got = vec![0; q.lanes.len()];
         while got.iter().sum::<usize>() < bytes {
-            let Some((lane, piece)) = q.next(Instant::now(), 1200) else { break };
+            let Some((lane, number, piece)) = q.next(Instant::now(), 1200) else { break };
             let n = match piece {
                 Piece::Stream(d) => d.len(),
                 Piece::Datagram(_, n, _) => n,
             };
-            q.sent(lane, n);
+            q.sent(lane, number, n);
             got[lane] += n;
         }
         got
@@ -873,7 +915,7 @@ mod tests {
         let now = Instant::now();
         q.push(0, vec![1; 10].into(), Mode::NoDelay, None, now);
         q.push(0, vec![2; 10].into(), Mode::Unreliable, None, now);
-        let Some((0, Piece::Datagram(d, 10, None))) = q.next(now + NO_DELAY * 2, 1200) else { panic!() };
+        let Some((0, 2, Piece::Datagram(d, 10, None))) = q.next(now + NO_DELAY * 2, 1200) else { panic!() };
         assert_eq!(d[PIECE_HEAD], 2);
         assert_eq!(q.unreliable, 10);
         assert_eq!(q.expired, 1);
@@ -889,12 +931,12 @@ mod tests {
         assert_eq!(q.replaced, 1);
         assert_eq!(q.unreliable, b"part0-new".len() + b"part1-old".len());
 
-        let Some((0, Piece::Datagram(d0, n0, _))) = q.next(now, 1200) else { panic!() };
-        q.sent(0, n0);
+        let Some((0, 3, Piece::Datagram(d0, n0, _))) = q.next(now, 1200) else { panic!() };
+        q.sent(0, 3, n0);
         assert_eq!(&d0[PIECE_HEAD..], b"part0-new");
 
-        let Some((0, Piece::Datagram(d1, n1, _))) = q.next(now, 1200) else { panic!() };
-        q.sent(0, n1);
+        let Some((0, 2, Piece::Datagram(d1, n1, _))) = q.next(now, 1200) else { panic!() };
+        q.sent(0, 2, n1);
         assert_eq!(&d1[PIECE_HEAD..], b"part1-old");
         assert!(q.next(now, 1200).is_none());
     }
@@ -905,8 +947,8 @@ mod tests {
         let data: Vec<u8> = (0..MAX_UNRELIABLE).map(|i| i as u8).collect();
         q.push(0, data.clone().into(), Mode::Unreliable, None, Instant::now());
         let mut out = vec![];
-        while let Some((l, Piece::Datagram(d, n, _))) = q.next(Instant::now(), 1200) {
-            q.sent(l, n);
+        while let Some((l, number, Piece::Datagram(d, n, _))) = q.next(Instant::now(), 1200) {
+            q.sent(l, number, n);
             out.push(d);
         }
         assert_eq!(out.len(), 14);
@@ -932,9 +974,210 @@ mod tests {
     fn empty_messages_go_out() {
         let mut q = Queue::new(&Config::default().lanes, NO_DELAY);
         q.push(0, Bytes::new(), Mode::Unreliable, None, Instant::now());
-        let Some((0, Piece::Datagram(d, 0, _))) = q.next(Instant::now(), 1200) else { panic!() };
-        q.sent(0, 0);
+        let Some((0, 1, Piece::Datagram(d, 0, _))) = q.next(Instant::now(), 1200) else { panic!() };
+        q.sent(0, 1, 0);
         assert!(q.next(Instant::now(), 1200).is_none());
         assert_eq!(Pieces::default().add(d), Some((0, 1, Bytes::new())));
+    }
+
+    /// 합계가 줄에 실제로 남은 것과 같은지 본다
+    fn check_totals(q: &Queue) {
+        let left = |reliable| -> usize {
+            q.lanes.iter().flat_map(|l| &l.out).filter(|m| m.reliable == reliable).map(|m| m.data.len() - m.sent).sum()
+        };
+        assert_eq!((q.reliable, q.unreliable), (left(true), left(false)));
+    }
+
+    /// 줄에 있는 것을 모두 내보내고, 받는 쪽이 맞춘 (번호, 본문)을 돌려준다
+    fn deliver(q: &mut Queue, now: Instant) -> Vec<(u32, Vec<u8>)> {
+        let (mut pieces, mut stream, mut got) = (Pieces::default(), vec![], vec![]);
+        while let Some((lane, number, piece)) = q.next(now, 1200) {
+            let n = match piece {
+                Piece::Stream(d) => {
+                    stream.extend_from_slice(&d);
+                    d.len()
+                }
+                Piece::Datagram(d, n, _) => {
+                    got.extend(pieces.add(d).map(|(_, number, data)| (number, data.to_vec())));
+                    n
+                }
+            };
+            q.sent(lane, number, n);
+            check_totals(q);
+        }
+        while !stream.is_empty() {
+            let word = |at: usize| u32::from_le_bytes(stream[at..at + 4].try_into().unwrap());
+            let (end, number) = (8 + word(0) as usize, word(4));
+            got.push((number, stream[8..end].to_vec()));
+            stream.drain(..end);
+        }
+        assert!(q.lanes.iter().all(|l| l.out.is_empty()));
+        got
+    }
+
+    /// 조각을 만들고 정산하기까지 잠금이 풀려 있는 사이에 맨 앞 메시지가 바뀌거나 사라지는 모든 경우
+    #[test]
+    fn a_piece_is_settled_only_on_the_message_it_was_cut_from() {
+        type Pick = fn(&mut Queue, Instant) -> (usize, u32, usize);
+        let picks: [Pick; 2] = [
+            |q, now| match q.next(now, 1200) {
+                Some((lane, number, Piece::Datagram(_, n, _))) => (lane, number, n),
+                _ => panic!("비신뢰 차례여야 한다"),
+            },
+            // 신뢰 스트림이 막힌 동안 대신 나가는 조각
+            |q, _| q.next_datagram(1200).map(|d| (d.lane, d.number, d.payload_len)).unwrap(),
+        ];
+        type Settle = fn(&mut Queue, (usize, u32, usize));
+        let settles: [Settle; 3] = [
+            |q, (lane, number, n)| q.sent(lane, number, n),
+            |q, (lane, number, _)| assert!(!q.abandon(lane, number)),
+            |q, (lane, number, _)| q.abandon_expired(lane, number),
+        ];
+        let now = Instant::now();
+        let queue = || {
+            let mut q = Queue::new(&Config::default().lanes, NO_DELAY);
+            q.push(0, vec![1; 1000].into(), Mode::NoDelay, Some(7), now);
+            q
+        };
+        for pick in picks {
+            for settle in settles {
+                // 최신 값으로 교체됐다: 짧게, 같게, 길게, 여러 조각으로
+                for len in [0, 200, 1000, 1100, 3000] {
+                    let mut q = queue();
+                    let piece = pick(&mut q, now);
+                    q.push(0, vec![2; len].into(), Mode::NoDelay, Some(7), now);
+                    settle(&mut q, piece);
+                    check_totals(&q);
+                    assert_eq!((q.replaced, q.expired), (1, 0), "교체된 새 값은 만료된 것이 아니다");
+                    assert_eq!(deliver(&mut q, now), [(2, vec![2; len])]);
+                }
+                // 만료로 치워졌다: 뒤에 아무것도 없거나, 비신뢰가 있거나, 신뢰가 있다
+                for behind in [None, Some(Mode::Unreliable), Some(Mode::Reliable)] {
+                    let mut q = queue();
+                    if let Some(mode) = behind {
+                        q.push(0, vec![2; 5000].into(), mode, None, now);
+                    }
+                    let piece = pick(&mut q, now);
+                    q.purge_expired(now + NO_DELAY);
+                    settle(&mut q, piece);
+                    check_totals(&q);
+                    assert_eq!(q.expired, 1);
+                    let want: Vec<_> = behind.iter().map(|_| (2, vec![2; 5000])).collect();
+                    assert_eq!(deliver(&mut q, now), want, "{behind:?}");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn settling_the_front_message_still_works() {
+        let now = Instant::now();
+        let mut q = Queue::new(&Config::default().lanes, NO_DELAY);
+        for _ in 0..2 {
+            q.push(0, vec![1; 3000].into(), Mode::NoDelay, None, now);
+        }
+        let Some((0, 1, Piece::Datagram(_, n, _))) = q.next(now, 1200) else { panic!() };
+        q.sent(0, 1, n);
+        check_totals(&q);
+        // 나머지 조각을 기다리다 시한이 지나거나, 길이 좁아져 못 보낸다
+        q.abandon_expired(0, 1);
+        check_totals(&q);
+        assert!(q.abandon(0, 2) && q.lanes[0].out.is_empty());
+        assert_eq!((q.expired, q.unreliable), (1, 0));
+    }
+
+    async fn pair(config: &Config) -> (Peer, Peer, [quinn::Endpoint; 2]) {
+        let end = |server| {
+            let socket = crate::udp("127.0.0.1:0".parse().unwrap()).unwrap();
+            quinn::Endpoint::new(Default::default(), server, socket, Arc::new(quinn::TokioRuntime)).unwrap()
+        };
+        let (tls, cert) = crate::introducer::ephemeral_server_config().unwrap();
+        let (server, client) = (end(Some(tls)), end(None));
+        let dial = client.connect_with(crate::trust(cert).unwrap(), server.local_addr().unwrap(), "localhost").unwrap();
+        let (a, b) = tokio::try_join!(dial, async { server.accept().await.unwrap().await }).unwrap();
+        let peer = |conn| Peer::new(conn, config).unwrap();
+        (peer(a), peer(b), [server, client])
+    }
+
+    /// 잠금을 쥐고 `half`까지만 하다 패닉한 스레드를 만든다
+    fn poison<T: Send>(m: &Mutex<T>, half: impl FnOnce(&mut T) + Send) {
+        std::thread::scope(|s| {
+            let t = s.spawn(|| {
+                let mut held = m.lock().unwrap();
+                half(&mut held);
+                panic!("시험용 패닉");
+            });
+            assert!(t.join().is_err());
+        });
+        assert!(m.is_poisoned());
+    }
+
+    #[tokio::test]
+    async fn a_poisoned_queue_is_put_right_and_sending_goes_on() {
+        let (a, b, _ends) = pair(&Config::default()).await;
+        a.send(0, "하나", Mode::Reliable).unwrap();
+        // 합계를 고치다 말았다. 그대로 믿으면 `send`가 끝없이 `Full`이다.
+        poison(&a.inner.queue, |q| (q.reliable, q.unreliable) = (1 << 40, 1 << 40));
+        poison(&a.inner.loss, |_| {});
+        let s = a.status();
+        assert_eq!((s.pending_reliable, s.pending_unreliable), ("하나".len() + 8, 0));
+        assert!(!a.inner.queue.is_poisoned());
+        a.send(0, "둘", Mode::Reliable).unwrap();
+        a.send_replace(0, 1, "셋", Mode::Unreliable).unwrap();
+        let mut got = vec![];
+        for _ in 0..3 {
+            got.push(tokio::time::timeout(Duration::from_secs(2), b.recv()).await.unwrap().unwrap().data);
+        }
+        got.sort();
+        let mut want = ["하나", "둘", "셋"].map(Bytes::from);
+        want.sort();
+        assert_eq!(got, want);
+
+        // 전송 태스크가 먼저 오염을 만나도 죽지 않고, 작별 인사까지 마친다
+        poison(&a.inner.queue, |_| {});
+        a.inner.wake.notify_one();
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        assert!(!a.inner.queue.is_poisoned(), "전송 태스크가 되살려야 한다");
+        a.send(0, "넷", Mode::Reliable).unwrap();
+        let read = async { (b.recv().await.map(|m| m.data.clone()), b.recv().await.is_none()) };
+        let (done, last) = tokio::join!(a.finish(4, "끝", Duration::from_secs(2)), read);
+        assert_eq!((done, last), (true, (Some(Bytes::from("넷")), true)));
+        assert_eq!(b.closed(), Some(Closed::ByPeer { code: 4, reason: "끝".into() }));
+    }
+
+    #[tokio::test]
+    async fn a_writer_that_panics_is_reported_to_both_ends() {
+        let config = Config { lanes: [0, 1].map(|priority| Lane { priority, weight: 1 }).into(), ..Default::default() };
+        // 쉬고 있을 때와, 신뢰 메시지를 보내던 중일 때. 보내던 중이면 상대는 잘린 메시지를 먼저 볼 수도 있다.
+        for busy in [false, true] {
+            let (a, b, _ends) = pair(&config).await;
+            if busy {
+                a.send(1, vec![1; MAX_MESSAGE], Mode::Reliable).unwrap();
+                while a.status().pending_reliable > MAX_MESSAGE {
+                    tokio::task::yield_now().await;
+                }
+            }
+            // 아직 모르는 결함을 흉내 낸다: 전송 태스크가 잠금을 쥔 채 0으로 나누다 패닉한다
+            {
+                let mut q = a.inner.lock_queue();
+                assert_eq!(q.reliable > 0, busy);
+                q.push(0, vec![1; 10].into(), Mode::Unreliable, None, Instant::now());
+                let m = q.lanes[0].out.front_mut().unwrap();
+                (m.sent, m.piece) = (1, 0);
+            }
+            a.inner.wake.notify_one();
+            // 유휴 제한(10초)까지 기다리지 않고 양쪽이 바로 안다
+            let both = async { (a.recv().await.is_none(), b.recv().await.is_none()) };
+            assert_eq!(tokio::time::timeout(Duration::from_secs(2), both).await, Ok((true, true)));
+            let (Some(Closed::Lost(ours)), Some(Closed::Lost(theirs))) = (a.closed(), b.closed()) else {
+                panic!("{:?} {:?}", a.closed(), b.closed())
+            };
+            assert!(ours.contains("전송이 멈췄습니다") && ours.contains("divide by zero"), "{ours}");
+            assert!(busy || theirs == "상대의 전송이 멈췄습니다", "{theirs}");
+            // 죽은 뒤의 호출은 패닉하지도, 보낸 척하지도 않는다
+            assert_eq!(a.send(0, "늦음", Mode::Reliable), Err(SendError::Closed));
+            a.status();
+            assert!(!a.finish(0, "", Duration::from_secs(1)).await);
+        }
     }
 }

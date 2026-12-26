@@ -151,7 +151,7 @@ async fn stress_60hz_fps_3v3_lossy_and_congested() {
                 if peer.send_replace(1, 0, payload, Mode::NoDelay).is_ok() {
                     input_sent += 1;
                 }
-                if combat_sent < COMBAT_PER_GUEST && input_sent % 2 == 0 {
+                if combat_sent < COMBAT_PER_GUEST && input_sent.is_multiple_of(2) {
                     let mut ev = vec![0u8; 24];
                     ev[..4].copy_from_slice(&combat_sent.to_le_bytes());
                     if peer.send(0, ev, Mode::Reliable).is_ok() {
@@ -177,9 +177,9 @@ async fn stress_60hz_fps_3v3_lossy_and_congested() {
 
     // Host 60Hz 송신 루프 (스냅샷 2파트 send_replace + 신뢰 전투 이벤트 + Quality 모니터링)
     let mut tick = tokio::time::interval(Duration::from_micros(16_667));
-    let mut host_combat_sent = vec![0u32; GUESTS];
+    let mut host_combat_sent = [0u32; GUESTS];
     let mut qualities: Vec<Quality> = (0..GUESTS).map(|_| Quality::default()).collect();
-    let mut prev_pkts = vec![(0u64, 0u64); GUESTS];
+    let mut prev_pkts = [(0u64, 0u64); GUESTS];
     let mut last_q = Instant::now();
     let mut snap_ticks = 0u64;
     while start.elapsed() < DURATION {
@@ -188,14 +188,14 @@ async fn stress_60hz_fps_3v3_lossy_and_congested() {
         let now_us = start.elapsed().as_micros() as u64;
         for (g, peer) in host_peers.iter().enumerate() {
             let skip = 1u64 << qualities[g].drop;
-            if snap_ticks % skip == 0 {
+            if snap_ticks.is_multiple_of(skip) {
                 for part in 0..2u64 {
                     let mut snap = vec![part as u8; 900];
                     snap[..8].copy_from_slice(&now_us.to_le_bytes());
                     let _ = peer.send_replace(2, part, snap, Mode::NoDelay);
                 }
             }
-            if host_combat_sent[g] < COMBAT_PER_GUEST && snap_ticks % 2 == 0 {
+            if host_combat_sent[g] < COMBAT_PER_GUEST && snap_ticks.is_multiple_of(2) {
                 let mut ev = vec![0u8; 24];
                 ev[..4].copy_from_slice(&host_combat_sent[g].to_le_bytes());
                 if peer.send(0, ev, Mode::Reliable).is_ok() {

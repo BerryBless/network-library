@@ -9,6 +9,9 @@ use std::sync::Arc;
 use std::thread;
 use std::time::{Duration, Instant};
 
+/// 받은 패킷을 (보낸 주소, 내보낼 시각, 내용)으로 넘겨받는 쪽
+type Forward = Box<dyn FnMut(SocketAddr, Instant, &[u8]) + Send>;
+
 struct Rng(u32);
 
 impl Rng {
@@ -47,7 +50,7 @@ pub fn run(listen: SocketAddr, target: SocketAddr, delay_ms: u64, loss: f32, mbp
         println!("전달 {}, 버림 {}", shown[0].load(Relaxed), shown[1].load(Relaxed));
     });
 
-    let pump = move |from: Arc<UdpSocket>, seed: u32, mut to: Box<dyn FnMut(SocketAddr, Instant, &[u8]) + Send>| {
+    let pump = move |from: Arc<UdpSocket>, seed: u32, mut to: Forward| {
         let mut rng = Rng(seed.wrapping_mul(0x9E37_79B9) | 1);
         let mut buf = [0u8; 65536];
         let mut free_at: HashMap<SocketAddr, Instant> = HashMap::new();
